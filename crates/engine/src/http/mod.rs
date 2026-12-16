@@ -320,7 +320,7 @@ impl HttpSegmentedBackend {
             .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
             .unwrap_or_else(|| "default".to_string());
 
-        let desired_workers = req.max_connections.max(1);
+        let desired_workers = req.max_connections.clamp(1, 32);
         let initial_workers = self.host_caps.effective_cap(&host, desired_workers);
 
         let scheduler = Arc::new(match saved_segments {
@@ -388,7 +388,7 @@ impl HttpSegmentedBackend {
                     }
                 }
                 _ = tick.tick() => {
-                    let _ = flush_and_checkpoint(
+                    if let Err(err) = flush_and_checkpoint(
                         req.id,
                         ctx,
                         &writer,
@@ -396,12 +396,17 @@ impl HttpSegmentedBackend {
                         Some(total_bytes),
                         &mut last_tick_at,
                         &mut last_bytes,
-                    );
+                    ) {
+                        if first_error.is_none() {
+                            first_error = Some(WorkerFailure::Fatal(err));
+                            internal_cancel.cancel();
+                        }
+                    }
                 }
             }
         }
 
-        let _ = flush_and_checkpoint(
+        let final_checkpoint = flush_and_checkpoint(
             req.id,
             ctx,
             &writer,
@@ -421,6 +426,8 @@ impl HttpSegmentedBackend {
                 WorkerFailure::Fatal(e) => Err(e),
             };
         }
+
+        final_checkpoint?;
 
         if !scheduler.is_all_done() {
             return Err(TransferError::Network(
@@ -539,8 +546,12 @@ impl HttpSegmentedBackend {
                                 downloaded_bytes: offset,
                                 done: false,
                             }];
-                            let _ = writer.flush_all();
-                            let _ = ctx.db.save_segments(req.id, &seg, offset);
+                            writer
+                                .flush_all()
+                                .map_err(|e| TransferError::Io(e.to_string()))?;
+                            ctx.db
+                                .save_segments(req.id, &seg, offset)
+                                .map_err(|e| TransferError::Io(e.to_string()))?;
                             let _ = ctx.events.send(TransferEvent::Progress {
                                 downloaded_bytes: offset,
                                 total_bytes: probe.total_bytes,
@@ -578,8 +589,12 @@ impl HttpSegmentedBackend {
             } else {
                 Vec::new()
             };
-            let _ = writer.flush_all();
-            let _ = ctx.db.save_segments(req.id, &final_seg, offset);
+            writer
+                .flush_all()
+                .map_err(|e| TransferError::Io(e.to_string()))?;
+            ctx.db
+                .save_segments(req.id, &final_seg, offset)
+                .map_err(|e| TransferError::Io(e.to_string()))?;
             return Ok(offset);
         }
 
@@ -830,6 +845,7 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
                     params
                         .scheduler
                         .record_progress(work.index, slice.len() as u64);
+                    io_failures_on_segment = 0;
 
                     if current_offset > work.end_byte.load(Ordering::SeqCst) {
                         params.scheduler.mark_done(work.index);
@@ -868,11 +884,11 @@ fn flush_and_checkpoint(
     last_tick_at: &mut Instant,
     last_bytes: &mut u64,
 ) -> Result<(), TransferError> {
+    let snapshot = scheduler.snapshot();
+    let downloaded_bytes: u64 = snapshot.iter().map(|s| s.downloaded_bytes).sum();
     writer
         .flush_all()
         .map_err(|err| TransferError::Io(format!("failed to flush .part file: {err}")))?;
-    let snapshot = scheduler.snapshot();
-    let downloaded_bytes = scheduler.total_downloaded();
     ctx.db
         .save_segments(id, &snapshot, downloaded_bytes)
         .map_err(|err| TransferError::Io(format!("failed to checkpoint segments: {err}")))?;

@@ -78,7 +78,13 @@ impl HostConnectionCaps {
         let entry = map.entry(host.to_ascii_lowercase()).or_default();
         let baseline = match entry.learned_cap {
             Some(cap) => cap,
-            None => entry.observed_desired.max(4),
+            None => {
+                if entry.observed_desired == 0 {
+                    4
+                } else {
+                    entry.observed_desired
+                }
+            }
         };
         let next = (baseline / 2).max(1);
         entry.learned_cap = Some(next);
@@ -180,9 +186,22 @@ pub async fn probe_url(
 }
 
 fn extract_probe_result(resp: &Response, original_url: &str, from_range_get: bool) -> ProbeResult {
-    let headers = resp.headers();
-    let status = resp.status();
+    extract_probe_parts(
+        resp.status(),
+        resp.headers(),
+        resp.url().as_str(),
+        original_url,
+        from_range_get,
+    )
+}
 
+fn extract_probe_parts(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    final_url: &str,
+    original_url: &str,
+    from_range_get: bool,
+) -> ProbeResult {
     let etag = headers
         .get(ETAG)
         .and_then(|v| v.to_str().ok())
@@ -217,7 +236,8 @@ fn extract_probe_result(resp: &Response, original_url: &str, from_range_get: boo
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
 
     let supports_ranges = if from_range_get {
-        status == StatusCode::PARTIAL_CONTENT || accept_ranges_bytes
+        status == StatusCode::PARTIAL_CONTENT
+            || (status == StatusCode::RANGE_NOT_SATISFIABLE && accept_ranges_bytes)
     } else {
         accept_ranges_bytes
     };
@@ -226,7 +246,7 @@ fn extract_probe_result(resp: &Response, original_url: &str, from_range_get: boo
         .get(CONTENT_DISPOSITION)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_content_disposition_filename)
-        .or_else(|| filename_from_url(resp.url().as_str()))
+        .or_else(|| filename_from_url(final_url))
         .or_else(|| filename_from_url(original_url))
         .unwrap_or_else(|| "download".to_string());
 
@@ -361,6 +381,49 @@ mod tests {
         assert_eq!(caps.record_throttle("example.com"), 1);
         assert_eq!(caps.record_throttle("example.com"), 1);
         assert_eq!(caps.effective_cap("example.com", 8), 1);
+    }
+
+    #[test]
+    fn test_host_connection_caps_halves_small_observed_desired_on_first_throttle() {
+        let caps = HostConnectionCaps::new();
+        assert_eq!(caps.effective_cap("small.example", 2), 2);
+        assert_eq!(caps.record_throttle("small.example"), 1);
+        assert_eq!(caps.effective_cap("small.example", 8), 1);
+    }
+
+    #[test]
+    fn test_range_get_probe_with_200_ok_ignores_accept_ranges_header() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(ACCEPT_RANGES, "bytes".parse().unwrap());
+        headers.insert(CONTENT_LENGTH, "1024".parse().unwrap());
+
+        let ok_probe = extract_probe_parts(
+            StatusCode::OK,
+            &headers,
+            "https://example.com/file.bin",
+            "https://example.com/file.bin",
+            true,
+        );
+        assert!(!ok_probe.supports_ranges);
+        assert_eq!(ok_probe.total_bytes, Some(1024));
+
+        let head_probe = extract_probe_parts(
+            StatusCode::OK,
+            &headers,
+            "https://example.com/file.bin",
+            "https://example.com/file.bin",
+            false,
+        );
+        assert!(head_probe.supports_ranges);
+
+        let rns_probe = extract_probe_parts(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            &headers,
+            "https://example.com/empty.bin",
+            "https://example.com/empty.bin",
+            true,
+        );
+        assert!(rns_probe.supports_ranges);
     }
 
     #[test]
