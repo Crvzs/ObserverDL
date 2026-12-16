@@ -1,1 +1,6 @@
 //! ObserverDL transfer engine (HTTP segmented downloads, Mega protocol, proxy pool).
+
+pub mod backend;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod testserver;
+pub mod throttle;
