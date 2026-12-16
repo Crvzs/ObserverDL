@@ -2,6 +2,7 @@
 
 pub mod backend;
 pub mod http;
+pub mod mega;
 pub mod netwatch;
 pub mod proxy;
 #[cfg(any(test, feature = "test-utils"))]
