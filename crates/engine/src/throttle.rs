@@ -12,6 +12,7 @@ struct BucketState {
     last_refill: Instant,
     tokens: f64,
     seen_generation: u64,
+    last_bps: u64,
 }
 
 /// Thread-safe, dynamically reconfigurable token-bucket speed limiter.
@@ -41,6 +42,7 @@ impl SpeedLimiter {
                 last_refill: Instant::now(),
                 tokens: 0.0,
                 seen_generation: 0,
+                last_bps: encoded,
             }),
         })
     }
@@ -68,8 +70,9 @@ impl SpeedLimiter {
                 return;
             }
 
-            if state.seen_generation != current_gen {
+            if state.seen_generation != current_gen || state.last_bps != bps {
                 state.seen_generation = current_gen;
+                state.last_bps = bps;
                 state.tokens = 0.0;
                 state.last_refill = Instant::now();
             }

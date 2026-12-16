@@ -63,8 +63,39 @@ impl Default for MockServerConfig {
     }
 }
 
+#[derive(Clone)]
+struct ServerConfig {
+    body: Bytes,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    content_disposition: Option<String>,
+    support_ranges: bool,
+    omit_content_length: bool,
+    per_chunk_delay_ms: u64,
+    max_concurrent_before_429: Option<usize>,
+    drop_after_bytes: Option<usize>,
+    require_cookie: Option<String>,
+}
+
+impl From<MockServerConfig> for ServerConfig {
+    fn from(cfg: MockServerConfig) -> Self {
+        Self {
+            body: Bytes::from(cfg.body),
+            etag: cfg.etag,
+            last_modified: cfg.last_modified,
+            content_disposition: cfg.content_disposition,
+            support_ranges: cfg.support_ranges,
+            omit_content_length: cfg.omit_content_length,
+            per_chunk_delay_ms: cfg.per_chunk_delay_ms,
+            max_concurrent_before_429: cfg.max_concurrent_before_429,
+            drop_after_bytes: cfg.drop_after_bytes,
+            require_cookie: cfg.require_cookie,
+        }
+    }
+}
+
 struct ServerState {
-    config: RwLock<MockServerConfig>,
+    config: RwLock<ServerConfig>,
     active_requests: AtomicUsize,
     peak_concurrent: AtomicUsize,
     dropped_once: AtomicBool,
@@ -92,7 +123,7 @@ impl MockHttpServer {
         let addr = listener.local_addr().expect("mock HTTP server local addr");
 
         let state = Arc::new(ServerState {
-            config: RwLock::new(cfg),
+            config: RwLock::new(ServerConfig::from(cfg)),
             active_requests: AtomicUsize::new(0),
             peak_concurrent: AtomicUsize::new(0),
             dropped_once: AtomicBool::new(false),
@@ -135,7 +166,7 @@ impl MockHttpServer {
     /// Replaces the server's payload body at runtime for subsequent requests.
     pub fn set_body(&self, bytes: Vec<u8>) {
         let mut cfg = self.state.config.write().expect("mock server config lock");
-        cfg.body = bytes;
+        cfg.body = Bytes::from(bytes);
     }
 
     /// Returns the peak number of concurrent in-flight `GET` requests observed so far.
@@ -215,7 +246,7 @@ async fn handle_request(
             if let Some(range_header) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
                 match parse_byte_range(range_header, total_len) {
                     RangeDecision::Satisfiable { start, end } => {
-                        let slice = Bytes::copy_from_slice(&cfg.body[start as usize..=end as usize]);
+                        let slice = cfg.body.slice(start as usize..=end as usize);
                         let cr = format!("bytes {start}-{end}/{total_len}");
                         (StatusCode::PARTIAL_CONTENT, slice, Some(cr))
                     }
@@ -226,15 +257,13 @@ async fn handle_request(
                         }
                         return resp;
                     }
-                    RangeDecision::Ignore => {
-                        (StatusCode::OK, Bytes::from(cfg.body.clone()), None)
-                    }
+                    RangeDecision::Ignore => (StatusCode::OK, cfg.body.clone(), None),
                 }
             } else {
-                (StatusCode::OK, Bytes::from(cfg.body.clone()), None)
+                (StatusCode::OK, cfg.body.clone(), None)
             }
         } else {
-            (StatusCode::OK, Bytes::from(cfg.body.clone()), None)
+            (StatusCode::OK, cfg.body.clone(), None)
         };
 
     let response_len = range_slice.len();
@@ -328,6 +357,7 @@ fn build_chunked_stream(
     stream::unfold(initial, |mut st| async move {
         if let Some(threshold) = st.drop_after {
             if st.bytes_sent >= threshold
+                && !st.chunks.is_empty()
                 && st
                     .state
                     .dropped_once

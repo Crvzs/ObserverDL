@@ -224,6 +224,54 @@ async fn test_mock_server_cookie_auth_and_drop_once() {
 }
 
 #[tokio::test]
+async fn test_mock_server_drop_after_bytes_does_not_fire_at_exact_eof() {
+    let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    let server = MockHttpServer::start(MockServerConfig {
+        body: payload.clone(),
+        support_ranges: true,
+        drop_after_bytes: Some(1024),
+        ..Default::default()
+    })
+    .await;
+
+    let client = reqwest::Client::new();
+
+    // Exact-length range (1024 == drop_after_bytes) has no remaining chunks after 1024 bytes,
+    // so it must complete without firing a spurious drop after the final byte.
+    let exact = client
+        .get(server.url("/exact"))
+        .header("Range", "bytes=0-1023")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exact.status(), 206);
+    assert_eq!(exact.bytes().await.unwrap().as_ref(), &payload[..1024]);
+
+    // A subsequent larger request still hits the one-time mid-stream drop after 1024 bytes.
+    let larger = client
+        .get(server.url("/exact"))
+        .header("Range", "bytes=0-2047")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(larger.status(), 206);
+    assert!(
+        larger.bytes().await.is_err(),
+        "expected mid-stream drop when remaining bytes follow drop_after_bytes"
+    );
+
+    // Retry succeeds with all 2048 bytes.
+    let retry = client
+        .get(server.url("/exact"))
+        .header("Range", "bytes=0-2047")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), 206);
+    assert_eq!(retry.bytes().await.unwrap().as_ref(), &payload[..2048]);
+}
+
+#[tokio::test]
 async fn test_mock_server_runtime_mutation_and_no_ranges() {
     let server = MockHttpServer::start(MockServerConfig {
         body: b"initial".to_vec(),
