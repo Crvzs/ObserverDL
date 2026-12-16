@@ -611,6 +611,63 @@ fn test_encrypted_7z_and_rar_path_traversal_safety() {
         b"7z encrypted payload"
     );
 
+    // 1b. Encrypted .7z with unencrypted header (set_encrypt_header(false))
+    let plain_hdr_7z = dir.path().join("vault_plain_hdr.7z");
+    {
+        let mut sz = sevenz_rust2::ArchiveWriter::create(&plain_hdr_7z).unwrap();
+        sz.set_encrypt_header(false);
+        sz.set_content_methods(vec![
+            sevenz_rust2::encoder_options::AesEncoderOptions::new(
+                sevenz_rust2::Password::from("s3cr3t"),
+            )
+            .into(),
+            sevenz_rust2::EncoderMethod::LZMA2.into(),
+        ]);
+        let data: &[u8] = b"7z unencrypted-header payload";
+        sz.push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("secret.txt"),
+            Some(data),
+        )
+        .unwrap();
+        sz.finish().unwrap();
+    }
+    let plain_hdr_set = detect_archive_sets(std::slice::from_ref(&plain_hdr_7z))
+        .into_iter()
+        .next()
+        .unwrap();
+    let plain_hdr_dest = dir.path().join("sz_plain_hdr_out");
+    let err_plain_bad_pw = extract_archive_set(
+        &plain_hdr_set,
+        &ExtractOptions {
+            dest_dir: plain_hdr_dest.clone(),
+            password: Some("wrong-pass".to_string()),
+            delete_archives_after_extract: true,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_plain_bad_pw, ArchiveError::WrongPassword),
+        "expected WrongPassword for unencrypted-header 7z, got {err_plain_bad_pw:?}"
+    );
+    assert!(
+        plain_hdr_7z.exists(),
+        "vault_plain_hdr.7z must NOT be deleted on wrong password"
+    );
+    let ok_plain_hdr = extract_archive_set(
+        &plain_hdr_set,
+        &ExtractOptions {
+            dest_dir: plain_hdr_dest,
+            password: Some("s3cr3t".to_string()),
+            delete_archives_after_extract: true,
+        },
+    )
+    .unwrap();
+    assert!(!plain_hdr_7z.exists());
+    assert_eq!(
+        fs::read(ok_plain_hdr.output_dir.join("secret.txt")).unwrap(),
+        b"7z unencrypted-header payload"
+    );
+
     // 2. RAR4 path traversal rejected before writing or deleting
     let evil_rar = dir.path().join("evil_rar.rar");
     fs::write(
@@ -638,4 +695,49 @@ fn test_encrypted_7z_and_rar_path_traversal_safety() {
     );
     assert!(!dir.path().join("escaped.txt").exists());
     assert!(evil_rar.exists(), "evil_rar.rar must NOT be deleted on traversal");
+}
+
+#[test]
+fn test_zip_symlink_rejected_and_preserves_archive() {
+    let dir = tempdir().unwrap();
+    let sym_zip = dir.path().join("symlink.zip");
+    {
+        let f = fs::File::create(&sym_zip).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let normal_opts = SimpleFileOptions::default();
+        zw.start_file("normal.txt", normal_opts).unwrap();
+        zw.write_all(b"harmless").unwrap();
+
+        zw.add_symlink("link.txt", "/etc/passwd", SimpleFileOptions::default())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+
+    let dest = dir.path().join("sym_out");
+    fs::create_dir_all(&dest).unwrap();
+    let set = detect_archive_sets(std::slice::from_ref(&sym_zip))
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let err = extract_archive_set(
+        &set,
+        &ExtractOptions {
+            dest_dir: dest.clone(),
+            password: None,
+            delete_archives_after_extract: true,
+        },
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(err, ArchiveError::PathTraversal(_)),
+        "expected PathTraversal for symlink entry, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_dir(&dest).unwrap().count(),
+        0,
+        "zero files or folders may be written to dest_dir when symlink is rejected"
+    );
+    assert!(sym_zip.exists(), "symlink.zip must NOT be deleted on rejection");
 }

@@ -400,7 +400,13 @@ fn map_7z_error(
             ArchiveError::WrongPassword
         }
         sevenz_rust2::Error::Io(e, msg) => {
-            if had_password && encrypted_context && e.kind() == io::ErrorKind::UnexpectedEof {
+            if had_password
+                && encrypted_context
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                )
+            {
                 return ArchiveError::WrongPassword;
             }
             if msg.is_empty() {
@@ -519,13 +525,32 @@ fn extract_7z(set: &ArchiveSet, opts: &ExtractOptions) -> Result<ExtractResult, 
             }
         };
 
-        if let Err(e) = io::copy(data, &mut out) {
-            drop(out);
-            let _ = fs::remove_file(&target_long);
-            return Err(sevenz_rust2::Error::Io(
-                e,
-                format!("extracting {}", target.display()).into(),
-            ));
+        use std::io::Write;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match data.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = out.write_all(&buf[..n]) {
+                        drop(out);
+                        let _ = fs::remove_file(&target_long);
+                        io_err = Some(ArchiveError::Io(format!(
+                            "failed to write {}: {e}",
+                            target.display()
+                        )));
+                        return Err(sevenz_rust2::Error::Other("aborted on file write".into()));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    drop(out);
+                    let _ = fs::remove_file(&target_long);
+                    return Err(sevenz_rust2::Error::Io(
+                        e,
+                        format!("extracting {}", target.display()).into(),
+                    ));
+                }
+            }
         }
 
         extracted_files.push(target);
