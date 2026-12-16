@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::Aes128;
 use axum::extract::Query;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -198,6 +200,11 @@ async fn test_mega_api_resolves_file_and_nested_folder_tree_neutralizing_travers
 
     let folder_payload = Arc::new(json!([{
         "f": [
+            {
+                "h": "VAULT0",
+                "p": "",
+                "t": 2
+            },
             {
                 "h": "ROOT01",
                 "p": "",
@@ -411,4 +418,54 @@ async fn test_mega_api_rejects_folder_parent_cycle() {
         .await
         .unwrap_err();
     assert!(matches!(err, TransferError::Network(ref msg) if msg.contains("cycle")));
+}
+
+#[test]
+fn test_mega_link_rejects_utf8_and_unsafe_handles() {
+    let file_key_b64 = URL_SAFE_NO_PAD.encode([7u8; 32]);
+
+    // Multi-byte UTF-8 where byte index 12 lands inside a codepoint must fail cleanly without panicking.
+    assert!(MegaLink::parse("a日本語テスト").is_err());
+    assert!(MegaLink::parse("日本語mega-node://FoLd/NoDe#key").is_err());
+
+    // Handles with query/fragment/percent/whitespace characters must be rejected.
+    for bad_handle in ["AbCd&n=evil", "AbCd?x=1", "AbCd%20", "AbCd;1"] {
+        assert!(
+            MegaLink::parse(&format!("https://mega.nz/file/{bad_handle}#{file_key_b64}")).is_err(),
+            "handle {bad_handle} must be rejected"
+        );
+        assert!(
+            MegaLink::parse(&format!("mega-node://{bad_handle}/ChIlD99#{file_key_b64}")).is_err(),
+            "mega-node folder handle {bad_handle} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_ctr_counter_block_layout_known_answer() {
+    let aes_key = [0x11u8; 16];
+    let nonce = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
+    let cipher = Aes128::new((&aes_key).into());
+
+    let mut expected_block0 = [0u8; 16];
+    expected_block0[..8].copy_from_slice(&nonce);
+    expected_block0[8..].copy_from_slice(&0u64.to_be_bytes());
+    cipher.encrypt_block((&mut expected_block0).into());
+
+    let mut expected_block1 = [0u8; 16];
+    expected_block1[..8].copy_from_slice(&nonce);
+    expected_block1[8..].copy_from_slice(&1u64.to_be_bytes());
+    cipher.encrypt_block((&mut expected_block1).into());
+
+    let mut actual_block0 = [0u8; 16];
+    decrypt_ctr_at_offset(&aes_key, &nonce, 0, &mut actual_block0);
+    assert_eq!(actual_block0, expected_block0);
+
+    let mut actual_block1 = [0u8; 16];
+    decrypt_ctr_at_offset(&aes_key, &nonce, 16, &mut actual_block1);
+    assert_eq!(actual_block1, expected_block1);
+
+    let mut actual_unaligned = [0u8; 11];
+    decrypt_ctr_at_offset(&aes_key, &nonce, 21, &mut actual_unaligned);
+    assert_eq!(actual_unaligned, expected_block1[5..16]);
 }

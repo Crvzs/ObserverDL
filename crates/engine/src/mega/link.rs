@@ -50,6 +50,9 @@ impl MegaLink {
         let fragment = parsed
             .fragment()
             .ok_or_else(|| anyhow!("Mega URL missing key fragment"))?;
+        if parsed.query().is_some() {
+            bail!("unexpected query string in Mega URL");
+        }
         let path = parsed.path().trim_matches('/');
 
         if let Some(handle) = path.strip_prefix("file/") {
@@ -131,11 +134,10 @@ impl MegaLink {
 }
 
 fn strip_scheme_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    if input.len() >= prefix.len() && input[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&input[prefix.len()..])
-    } else {
-        None
-    }
+    input
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &input[prefix.len()..])
 }
 
 fn parse_internal_child(rest: &str) -> anyhow::Result<MegaLink> {
@@ -173,7 +175,11 @@ fn parse_modern_folder_fragment(fragment: &str) -> anyhow::Result<(&str, Option<
 
 fn validate_handle(raw: &str, kind: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('/') || trimmed.chars().any(char::is_whitespace) {
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         bail!("invalid Mega {kind} handle: {raw}");
     }
     Ok(trimmed.to_string())

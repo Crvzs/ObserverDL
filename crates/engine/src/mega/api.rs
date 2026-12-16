@@ -123,7 +123,17 @@ impl MegaApiClient {
 
         let mut decoded_nodes = Vec::with_capacity(folder_resp.f.len());
         for raw in folder_resp.f {
-            let enc_key_b64 = extract_node_key_b64(&raw.k, folder_handle)?;
+            if raw.t != 0 && raw.t != 1 {
+                continue;
+            }
+            let raw_k = raw.k.as_deref().ok_or_else(|| {
+                TransferError::Network(format!("Mega node {} missing key field", raw.h))
+            })?;
+            let raw_a = raw.a.as_deref().ok_or_else(|| {
+                TransferError::Network(format!("Mega node {} missing attributes field", raw.h))
+            })?;
+
+            let enc_key_b64 = extract_node_key_b64(raw_k, folder_handle)?;
             let plain_key = decrypt_node_key(master_key, enc_key_b64).map_err(|e| {
                 TransferError::Network(format!("failed to decrypt Mega node key {}: {e}", raw.h))
             })?;
@@ -159,10 +169,10 @@ impl MegaApiClient {
                     };
                     (aes_key, None)
                 }
-                _ => continue,
+                _ => unreachable!("filtered non-file/non-folder nodes above"),
             };
 
-            let decrypted_name = decrypt_attributes(&aes_key, &raw.a).map_err(|e| {
+            let decrypted_name = decrypt_attributes(&aes_key, raw_a).map_err(|e| {
                 TransferError::Network(format!(
                     "failed to decrypt Mega attributes for {}: {e}",
                     raw.h
@@ -189,10 +199,10 @@ impl MegaApiClient {
         payload: &Value,
     ) -> Result<Value, TransferError> {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let mut url = format!("{}?id={seq}", self.base_url);
+        let seq_str = seq.to_string();
+        let mut params = vec![("id", seq_str.as_str())];
         if let Some(folder) = folder_handle {
-            url.push_str("&n=");
-            url.push_str(folder);
+            params.push(("n", folder));
         }
 
         let body = serde_json::to_vec(payload)
@@ -200,7 +210,8 @@ impl MegaApiClient {
 
         let response = self
             .http
-            .post(&url)
+            .post(&self.base_url)
+            .query(&params)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()
@@ -276,8 +287,10 @@ struct RawFolderNode {
     #[serde(default)]
     p: Option<String>,
     t: u8,
-    a: String,
-    k: String,
+    #[serde(default)]
+    a: Option<String>,
+    #[serde(default)]
+    k: Option<String>,
     #[serde(default)]
     s: Option<u64>,
 }
