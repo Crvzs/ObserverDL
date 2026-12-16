@@ -628,3 +628,142 @@ async fn test_mega_resolve_folder_links_and_download_child_without_gzip() {
         assert!(!lower.contains("gzip") && !lower.contains("deflate"));
     }
 }
+
+#[tokio::test]
+async fn test_mega_200_ok_on_nonzero_range_rejects_and_rotates_broken_proxy() {
+    let plaintext: Vec<u8> = (0..(2 * 1024 * 1024))
+        .map(|i| ((i * 17) % 251) as u8)
+        .collect();
+
+    // 1. Direct CDN ignoring Range on non-zero segment offset must fail with RangeNotSupported
+    //    and never finalize corrupt CTR-misaligned bytes.
+    let direct_server = MockMegaServer::start(MockMegaConfig {
+        filename: "no-range.bin".into(),
+        plaintext: plaintext.clone(),
+        ignore_range_on_cdn: true,
+        ..Default::default()
+    })
+    .await;
+
+    let dir1 = tempdir().unwrap();
+    let db1 = Arc::new(Database::open(&dir1.path().join("state.db")).unwrap());
+    let pkg1 = db1
+        .create_package(&NewPackage {
+            name: "norange".into(),
+            dest_dir: dir1.path().into(),
+            auto_extract: false,
+        })
+        .unwrap();
+    let dl1 = db1
+        .add_download(&NewDownload {
+            package_id: pkg1,
+            url: direct_server.file_url(),
+            filename: "no-range.bin".into(),
+            backend: BackendKind::Mega,
+            state: DownloadState::Queued,
+            total_bytes: None,
+        })
+        .unwrap();
+
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    let direct_backend = MegaBackend::with_api_base(
+        direct_server.api_url(),
+        ProxyPool::empty(),
+        NetworkChangeWatcher::start().unwrap(),
+    );
+    let err = direct_backend
+        .run(
+            TransferRequest {
+                id: dl1,
+                url: direct_server.file_url(),
+                dest_dir: dir1.path().into(),
+                filename: None,
+                max_connections: 2,
+                min_split_bytes: 512 * 1024,
+                ephemeral_headers: None,
+            },
+            TransferContext::new(
+                db1.clone(),
+                SpeedLimiter::new(None),
+                CancellationToken::new(),
+                tx1,
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TransferError::RangeNotSupported));
+    assert!(!dir1.path().join("no-range.bin").exists());
+    assert_eq!(
+        db1.get_download(dl1).unwrap().unwrap().state,
+        DownloadState::Failed
+    );
+
+    // 2. Proxy stripping Range on non-zero segment offset must be benched and rotated to healthy proxy.
+    let ok_server = MockMegaServer::start(MockMegaConfig {
+        filename: "proxy-range.bin".into(),
+        plaintext: plaintext.clone(),
+        ..Default::default()
+    })
+    .await;
+    let proxy_strip_1 = MockHttpProxy::start_stripping_range().await;
+    let proxy_strip_2 = MockHttpProxy::start_stripping_range().await;
+    let proxy_ok = MockHttpProxy::start_forwarding().await;
+    let pool = ProxyPool::from_raw_urls(
+        &[proxy_strip_1.url(), proxy_strip_2.url(), proxy_ok.url()],
+        Duration::from_secs(30),
+    )
+    .unwrap();
+
+    let dir2 = tempdir().unwrap();
+    let db2 = Arc::new(Database::open(&dir2.path().join("state.db")).unwrap());
+    let pkg2 = db2
+        .create_package(&NewPackage {
+            name: "proxyrange".into(),
+            dest_dir: dir2.path().into(),
+            auto_extract: false,
+        })
+        .unwrap();
+    let dl2 = db2
+        .add_download(&NewDownload {
+            package_id: pkg2,
+            url: ok_server.file_url(),
+            filename: "proxy-range.bin".into(),
+            backend: BackendKind::Mega,
+            state: DownloadState::Queued,
+            total_bytes: None,
+        })
+        .unwrap();
+
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let proxied_backend = MegaBackend::with_api_base(
+        ok_server.api_url(),
+        pool.clone(),
+        NetworkChangeWatcher::start().unwrap(),
+    )
+    .with_wait_on_quota(false);
+    let out = proxied_backend
+        .run(
+            TransferRequest {
+                id: dl2,
+                url: ok_server.file_url(),
+                dest_dir: dir2.path().into(),
+                filename: None,
+                max_connections: 2,
+                min_split_bytes: 512 * 1024,
+                ephemeral_headers: None,
+            },
+            TransferContext::new(db2, SpeedLimiter::new(None), CancellationToken::new(), tx2),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        Sha256::digest(std::fs::read(&out).unwrap()),
+        Sha256::digest(&plaintext)
+    );
+    assert!(
+        pool.healthy_count() <= 2,
+        "range-stripping proxy serving non-zero offset must be benched"
+    );
+    assert!(proxy_ok.request_count() >= 1);
+}

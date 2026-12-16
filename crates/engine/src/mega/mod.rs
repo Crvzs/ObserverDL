@@ -509,12 +509,15 @@ impl MegaBackend {
         final_path: &std::path::Path,
         resolved: &MegaResolvedFile,
     ) -> Result<PathBuf, TransferError> {
-        let verified = MegaMacVerifier::verify_file(
-            part_path,
-            &resolved.key.aes_key,
-            &resolved.key.nonce,
-            &resolved.key.meta_mac,
-        )
+        let verify_path = part_path.to_path_buf();
+        let aes_key = resolved.key.aes_key;
+        let nonce = resolved.key.nonce;
+        let meta_mac = resolved.key.meta_mac;
+        let verified = tokio::task::spawn_blocking(move || {
+            MegaMacVerifier::verify_file(&verify_path, &aes_key, &nonce, &meta_mac)
+        })
+        .await
+        .map_err(|err| TransferError::Io(format!("Mega MAC verification task panicked: {err}")))?
         .map_err(|err| TransferError::Io(format!("Mega MAC verification failed to read: {err}")))?;
 
         if !verified {
@@ -738,7 +741,27 @@ async fn run_mega_worker(params: MegaWorkerParams) -> Result<(), MegaWorkerFailu
             continue;
         }
 
-        if status != StatusCode::PARTIAL_CONTENT && !status.is_success() {
+        if status == StatusCode::OK && current_offset > 0 {
+            params.scheduler.requeue_remaining(work.index);
+            if let Some(lease) = active_lease.as_ref() {
+                params.proxy_pool.report_quota_or_stall(lease.id(), None);
+                proxy_rotations_on_segment += 1;
+                let max_rotations = params
+                    .proxy_pool
+                    .len()
+                    .saturating_mul(2)
+                    .max(MAX_IO_RETRIES_PER_SEGMENT);
+                if proxy_rotations_on_segment > max_rotations {
+                    return Err(MegaWorkerFailure::Fatal(TransferError::RangeNotSupported));
+                }
+                continue;
+            }
+            return Err(MegaWorkerFailure::Fatal(TransferError::RangeNotSupported));
+        }
+
+        let allowed_success = status == StatusCode::PARTIAL_CONTENT
+            || (status == StatusCode::OK && current_offset == 0);
+        if !allowed_success {
             params.scheduler.requeue_remaining(work.index);
             return Err(MegaWorkerFailure::Fatal(TransferError::Network(format!(
                 "unexpected HTTP {status} from Mega CDN for segment {}",

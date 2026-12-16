@@ -45,6 +45,8 @@ pub struct MockMegaConfig {
     pub per_chunk_delay_ms: u64,
     /// Optional byte index in the served ciphertext to flip so CBC-MAC verification fails.
     pub corrupt_ciphertext_at: Option<usize>,
+    /// When `true`, CDN ignores `Range` headers and always returns `200 OK` with full ciphertext.
+    pub ignore_range_on_cdn: bool,
 }
 
 impl Default for MockMegaConfig {
@@ -55,6 +57,7 @@ impl Default for MockMegaConfig {
             quota_509_after_bytes: None,
             per_chunk_delay_ms: 0,
             corrupt_ciphertext_at: None,
+            ignore_range_on_cdn: false,
         }
     }
 }
@@ -71,6 +74,7 @@ struct MegaServerState {
     quota_509_after_bytes: RwLock<Option<usize>>,
     bytes_served: AtomicUsize,
     per_chunk_delay_ms: u64,
+    ignore_range_on_cdn: bool,
     observed_accept_encodings: Mutex<Vec<Option<String>>>,
 }
 
@@ -156,6 +160,7 @@ impl MockMegaServer {
             quota_509_after_bytes: RwLock::new(cfg.quota_509_after_bytes),
             bytes_served: AtomicUsize::new(0),
             per_chunk_delay_ms: cfg.per_chunk_delay_ms,
+            ignore_range_on_cdn: cfg.ignore_range_on_cdn,
             observed_accept_encodings: Mutex::new(Vec::new()),
         });
 
@@ -291,8 +296,9 @@ async fn handle_cdn(
     }
 
     let total_len = state.ciphertext.len() as u64;
-    let (status, range_slice, content_range) =
-        if let Some(range_header) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+    let (status, range_slice, content_range) = if state.ignore_range_on_cdn {
+        (StatusCode::OK, state.ciphertext.clone(), None)
+    } else if let Some(range_header) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
             match parse_byte_range(range_header, total_len) {
                 RangeDecision::Satisfiable { start, end } => {
                     let slice = state.ciphertext.slice(start as usize..=end as usize);
@@ -406,6 +412,7 @@ fn build_quota_aware_stream(
 #[derive(Clone)]
 struct ProxyState {
     always_509: bool,
+    strip_range: bool,
     request_count: Arc<AtomicUsize>,
     forward_client: reqwest::Client,
 }
@@ -426,15 +433,20 @@ impl Drop for MockHttpProxy {
 impl MockHttpProxy {
     /// Starts a mock HTTP proxy that responds to every request with `509 Bandwidth Limit Exceeded`.
     pub async fn start_always_509() -> Self {
-        Self::start_inner(true).await
+        Self::start_inner(true, false).await
     }
 
     /// Starts a mock HTTP proxy that forwards absolute-URI HTTP requests (including `Range`) cleanly.
     pub async fn start_forwarding() -> Self {
-        Self::start_inner(false).await
+        Self::start_inner(false, false).await
     }
 
-    async fn start_inner(always_509: bool) -> Self {
+    /// Starts a mock HTTP proxy that strips the `Range` header before forwarding (forcing `200 OK`).
+    pub async fn start_stripping_range() -> Self {
+        Self::start_inner(false, true).await
+    }
+
+    async fn start_inner(always_509: bool, strip_range: bool) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock HTTP proxy");
@@ -450,6 +462,7 @@ impl MockHttpProxy {
 
         let state = ProxyState {
             always_509,
+            strip_range,
             request_count: Arc::clone(&request_count),
             forward_client,
         };
@@ -521,6 +534,7 @@ async fn handle_proxy(State(state): State<ProxyState>, req: Request) -> Response
             || *name == TRAILER
             || *name == TRANSFER_ENCODING
             || *name == UPGRADE
+            || (state.strip_range && *name == RANGE)
         {
             continue;
         }
