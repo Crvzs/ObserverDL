@@ -37,3 +37,7 @@ tempfile = "3"
 [[test]]
 name = "throttle_and_server"
 required-features = ["test-utils"]
+
+[[test]]
+name = "http_engine"
+required-features = ["test-utils"]
