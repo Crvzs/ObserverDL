@@ -35,7 +35,7 @@ impl AppPaths {
         Ok(Self {
             is_portable: false,
             config_dir: proj_dirs.config_dir().to_path_buf(),
-            data_dir: proj_dirs.data_local_dir().to_path_buf(),
+            data_dir: proj_dirs.data_dir().to_path_buf(),
         })
     }
 
@@ -76,5 +76,51 @@ impl AppPaths {
     /// Directory containing managed external helper tools (e.g., ffmpeg, 7z).
     pub fn tools_dir(&self) -> PathBuf {
         self.data_dir.join("tools")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_non_portable_uses_roaming_data_dir_and_subpaths() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::resolve_for_exe(dir.path()).unwrap();
+        assert!(!paths.is_portable);
+
+        let proj_dirs =
+            directories::ProjectDirs::from("", branding::APP_SLUG, branding::APP_NAME).unwrap();
+        assert_eq!(paths.config_dir(), proj_dirs.config_dir().to_path_buf());
+        assert_eq!(paths.data_dir(), proj_dirs.data_dir().to_path_buf());
+        assert_eq!(
+            paths.settings_path(),
+            proj_dirs.config_dir().join("settings.json")
+        );
+        assert_eq!(paths.db_path(), proj_dirs.data_dir().join("state.db"));
+        assert_eq!(
+            paths.resolvers_dir(),
+            proj_dirs.data_dir().join("resolvers")
+        );
+        assert_eq!(paths.tools_dir(), proj_dirs.data_dir().join("tools"));
+
+        if cfg!(windows) {
+            assert_eq!(paths.config_dir().parent(), paths.data_dir().parent());
+        }
+    }
+
+    #[test]
+    fn test_portable_exposes_config_resolvers_and_tools_dirs() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("portable.flag"), b"").unwrap();
+        let paths = AppPaths::resolve_for_exe(dir.path()).unwrap();
+        assert!(paths.is_portable);
+
+        let expected_data = dir.path().join("data");
+        assert_eq!(paths.config_dir(), expected_data);
+        assert_eq!(paths.data_dir(), expected_data);
+        assert_eq!(paths.resolvers_dir(), expected_data.join("resolvers"));
+        assert_eq!(paths.tools_dir(), expected_data.join("tools"));
     }
 }

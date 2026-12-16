@@ -29,10 +29,11 @@ mod platform {
 
     pub fn protect_string(plaintext: &str) -> anyhow::Result<String> {
         let bytes = plaintext.as_bytes();
+        let mut empty_sentinel = [0u8; 1];
         let in_blob = CRYPT_INTEGER_BLOB {
             cbData: u32::try_from(bytes.len()).context("plaintext exceeds DPAPI size limit")?,
             pbData: if bytes.is_empty() {
-                ptr::null_mut()
+                empty_sentinel.as_mut_ptr()
             } else {
                 bytes.as_ptr().cast_mut()
             },
@@ -76,10 +77,11 @@ mod platform {
             .decode(b64_ciphertext.trim())
             .context("invalid Base64 DPAPI payload")?;
 
+        let mut empty_sentinel = [0u8; 1];
         let in_blob = CRYPT_INTEGER_BLOB {
             cbData: u32::try_from(raw.len()).context("ciphertext exceeds DPAPI size limit")?,
             pbData: if raw.is_empty() {
-                ptr::null_mut()
+                empty_sentinel.as_mut_ptr()
             } else {
                 raw.as_ptr().cast_mut()
             },
@@ -139,4 +141,23 @@ pub fn protect_string(plaintext: &str) -> anyhow::Result<String> {
 /// Decrypts Base64 DPAPI ciphertext produced by [`protect_string`].
 pub fn unprotect_string(b64_ciphertext: &str) -> anyhow::Result<String> {
     platform::unprotect_string(b64_ciphertext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_empty_string_dpapi_roundtrip() {
+        let blob = protect_string("").unwrap();
+        let plain = unprotect_string(&blob).unwrap();
+        assert_eq!(plain, "");
+    }
+
+    #[test]
+    fn test_invalid_base64_and_corrupt_blob_return_error() {
+        assert!(unprotect_string("not!valid!base64").is_err());
+        assert!(unprotect_string("AAAA").is_err());
+        assert!(unprotect_string("").is_err());
+    }
 }

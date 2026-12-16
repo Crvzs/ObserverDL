@@ -108,23 +108,68 @@ pub fn resolve_safe_child_path(base_dir: &Path, relative: &str) -> anyhow::Resul
 }
 
 /// Prepends `\\?\` (or `\\?\UNC\` for UNC paths) on Windows when an absolute path is >= 240 chars.
+///
+/// Lexically normalizes `/` separators, `.`, and `..` segments before applying verbatim prefixes,
+/// because Windows `\\?\` paths bypass Win32 path normalization.
 pub fn to_windows_long_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
+        use std::path::Prefix;
+
         if !path.is_absolute() {
             return path.to_path_buf();
         }
-        let s = path.to_string_lossy();
-        if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
-            return path.to_path_buf();
+
+        let mut prefix_kind = None;
+        let mut segments: Vec<String> = Vec::new();
+
+        for component in path.components() {
+            match component {
+                Component::Prefix(p) => match p.kind() {
+                    Prefix::Verbatim(_)
+                    | Prefix::VerbatimUNC(_, _)
+                    | Prefix::VerbatimDisk(_)
+                    | Prefix::DeviceNS(_) => return path.to_path_buf(),
+                    kind => prefix_kind = Some(kind),
+                },
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    segments.pop();
+                }
+                Component::Normal(seg) => {
+                    segments.push(seg.to_string_lossy().into_owned());
+                }
+            }
         }
-        if s.len() < WINDOWS_LONG_PATH_THRESHOLD {
-            return path.to_path_buf();
+
+        match prefix_kind {
+            Some(Prefix::Disk(drive_byte)) => {
+                let drive = drive_byte as char;
+                let normalized = if segments.is_empty() {
+                    format!(r"{drive}:\")
+                } else {
+                    format!(r"{drive}:\{}", segments.join(r"\"))
+                };
+                if normalized.len() < WINDOWS_LONG_PATH_THRESHOLD {
+                    return path.to_path_buf();
+                }
+                PathBuf::from(format!(r"\\?\{normalized}"))
+            }
+            Some(Prefix::UNC(server, share)) => {
+                let server = server.to_string_lossy();
+                let share = share.to_string_lossy();
+                let tail = if segments.is_empty() {
+                    format!(r"{server}\{share}")
+                } else {
+                    format!(r"{server}\{share}\{}", segments.join(r"\"))
+                };
+                if 2 + tail.len() < WINDOWS_LONG_PATH_THRESHOLD {
+                    return path.to_path_buf();
+                }
+                PathBuf::from(format!(r"\\?\UNC\{tail}"))
+            }
+            _ => path.to_path_buf(),
         }
-        if let Some(unc_tail) = s.strip_prefix(r"\\") {
-            return PathBuf::from(format!(r"\\?\UNC\{unc_tail}"));
-        }
-        PathBuf::from(format!(r"\\?\{s}"))
     }
 
     #[cfg(not(windows))]
@@ -189,12 +234,38 @@ mod tests {
         let short = Path::new(r"C:\downloads\short.bin");
         assert_eq!(to_windows_long_path(short), short);
 
+        let relative_long = format!("downloads/{}.bin", "a".repeat(250));
+        assert_eq!(
+            to_windows_long_path(Path::new(&relative_long)),
+            Path::new(&relative_long)
+        );
+
         let long_str = format!(r"C:\downloads\{}.bin", "a".repeat(250));
         let long_path = Path::new(&long_str);
         let converted = to_windows_long_path(long_path);
         if cfg!(windows) {
             assert_eq!(converted, PathBuf::from(format!(r"\\?\{long_str}")));
             assert_eq!(to_windows_long_path(&converted), converted);
+
+            let forward_unnorm = format!("C:/downloads/./sub/../{}.bin", "b".repeat(250));
+            let expected_norm = format!(r"\\?\C:\downloads\{}.bin", "b".repeat(250));
+            assert_eq!(
+                to_windows_long_path(Path::new(&forward_unnorm)),
+                PathBuf::from(expected_norm)
+            );
+
+            let collapsed_short = format!(r"C:\{}\..\..\short.bin", "c".repeat(250));
+            assert_eq!(
+                to_windows_long_path(Path::new(&collapsed_short)),
+                Path::new(&collapsed_short)
+            );
+
+            let unc_forward = format!("//fileserver/share/sub/../{}.bin", "u".repeat(240));
+            let expected_unc = format!(r"\\?\UNC\fileserver\share\{}.bin", "u".repeat(240));
+            assert_eq!(
+                to_windows_long_path(Path::new(&unc_forward)),
+                PathBuf::from(expected_unc)
+            );
         }
     }
 }
