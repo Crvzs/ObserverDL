@@ -187,6 +187,34 @@ impl Database {
         Ok(downloads)
     }
 
+    /// Lists all persisted downloads belonging to `package_id`, ordered by insertion ID.
+    pub fn list_downloads_for_package(
+        &self,
+        package_id: PackageId,
+    ) -> anyhow::Result<Vec<DownloadRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, package_id, url, filename, backend, state,
+                        total_bytes, downloaded_bytes, etag, last_modified, error,
+                        created_at, updated_at
+                 FROM downloads
+                 WHERE package_id = ?1
+                 ORDER BY id ASC",
+            )
+            .context("failed to prepare list_downloads_for_package query")?;
+
+        let rows = stmt
+            .query_map(params![package_id.0], row_to_download)
+            .context("failed to execute list_downloads_for_package query")?;
+
+        let mut downloads = Vec::new();
+        for row in rows {
+            downloads.push(row??);
+        }
+        Ok(downloads)
+    }
+
     /// Updates probed remote metadata (`total_bytes`, `etag`, `last_modified`, `filename`).
     ///
     /// Any `None` argument preserves the existing column value.
@@ -818,5 +846,63 @@ mod tests {
             "Database::open should wait via busy_timeout: {:?}",
             opened.err()
         );
+    }
+
+    #[test]
+    fn test_list_downloads_for_package_filters_and_orders_by_id() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("pkg_filter.db")).unwrap();
+        let pkg_a = db
+            .create_package(&NewPackage {
+                name: "PkgA".into(),
+                dest_dir: dir.path().join("a"),
+                auto_extract: true,
+            })
+            .unwrap();
+        let pkg_b = db
+            .create_package(&NewPackage {
+                name: "PkgB".into(),
+                dest_dir: dir.path().join("b"),
+                auto_extract: false,
+            })
+            .unwrap();
+
+        let a1 = db
+            .add_download(&NewDownload {
+                package_id: pkg_a,
+                url: "https://example.test/a1".into(),
+                filename: "a1.zip".into(),
+                backend: BackendKind::HttpSegmented,
+                state: DownloadState::Completed,
+                total_bytes: None,
+            })
+            .unwrap();
+        let _b1 = db
+            .add_download(&NewDownload {
+                package_id: pkg_b,
+                url: "https://example.test/b1".into(),
+                filename: "b1.zip".into(),
+                backend: BackendKind::HttpSegmented,
+                state: DownloadState::Completed,
+                total_bytes: None,
+            })
+            .unwrap();
+        let a2 = db
+            .add_download(&NewDownload {
+                package_id: pkg_a,
+                url: "https://example.test/a2".into(),
+                filename: "a2.zip".into(),
+                backend: BackendKind::HttpSegmented,
+                state: DownloadState::Queued,
+                total_bytes: None,
+            })
+            .unwrap();
+
+        let list_a = db.list_downloads_for_package(pkg_a).unwrap();
+        assert_eq!(list_a.len(), 2);
+        assert_eq!(list_a[0].id, a1);
+        assert_eq!(list_a[1].id, a2);
+        assert_eq!(db.list_downloads_for_package(pkg_b).unwrap().len(), 1);
+        assert!(db.list_downloads_for_package(PackageId(9999)).unwrap().is_empty());
     }
 }
