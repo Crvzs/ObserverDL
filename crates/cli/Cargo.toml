@@ -4,3 +4,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[dependencies]
+observerdl-core = { path = "../core" }
+observerdl-engine = { path = "../engine" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+observerdl-engine = { path = "../engine", features = ["test-utils"] }
+sha2 = "0.10"
+tempfile = "3"

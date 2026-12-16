@@ -1,0 +1,217 @@
+use observerdl_core::db::Database;
+use observerdl_core::model::{BackendKind, DownloadState, NewDownload, NewPackage};
+use observerdl_engine::backend::{TransferBackend, TransferContext, TransferError, TransferRequest};
+use observerdl_engine::http::HttpSegmentedBackend;
+use observerdl_engine::testserver::{MockHttpServer, MockServerConfig};
+use observerdl_engine::throttle::SpeedLimiter;
+use sha2::{Digest, Sha256};
+use std::process::Command;
+use std::sync::Arc;
+use tempfile::tempdir;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cli_check_and_download_e2e() {
+    let bin = env!("CARGO_BIN_EXE_observerdl-cli");
+
+    // Verify --check works without --data-dir and prints branding + path info.
+    let check = Command::new(bin).arg("--check").output().unwrap();
+    assert!(check.status.success());
+    let stdout = String::from_utf8_lossy(&check.stdout);
+    assert!(stdout.contains("ObserverDL"));
+
+    // Verify --check also works with --data-dir rooted at a temporary directory.
+    let data_dir = tempdir().unwrap();
+    let check_custom = Command::new(bin)
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert!(check_custom.status.success());
+    let custom_stdout = String::from_utf8_lossy(&check_custom.stdout);
+    assert!(custom_stdout.contains("ObserverDL"));
+    assert!(custom_stdout.contains(data_dir.path().to_str().unwrap()));
+
+    let payload: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 241) as u8).collect();
+    let server = MockHttpServer::start(MockServerConfig {
+        body: payload.clone(),
+        support_ranges: true,
+        ..Default::default()
+    })
+    .await;
+
+    let out_dir = tempdir().unwrap();
+    let status = Command::new(bin)
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "download",
+            &server.url("/sample.bin"),
+            "--output-dir",
+            out_dir.path().to_str().unwrap(),
+            "--connections",
+            "4",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let downloaded = std::fs::read(out_dir.path().join("sample.bin")).unwrap();
+    assert_eq!(Sha256::digest(&downloaded), Sha256::digest(&payload));
+
+    let status_out = Command::new(bin)
+        .args(["--data-dir", data_dir.path().to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    assert!(status_text.contains("sample.bin"));
+    assert!(status_text.contains("completed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cli_resume_paused_download_e2e() {
+    let bin = env!("CARGO_BIN_EXE_observerdl-cli");
+    let payload: Vec<u8> = (0..(3 * 1024 * 1024)).map(|i| ((i * 17) % 251) as u8).collect();
+    let server = MockHttpServer::start(MockServerConfig {
+        body: payload.clone(),
+        etag: Some("\"resume-e2e\"".into()),
+        support_ranges: true,
+        per_chunk_delay_ms: 15,
+        ..Default::default()
+    })
+    .await;
+
+    let data_dir = tempdir().unwrap();
+    let out_dir = tempdir().unwrap();
+    let db = Arc::new(Database::open(&data_dir.path().join("state.db")).unwrap());
+    let pkg_id = db
+        .create_package(&NewPackage {
+            name: "cli-resume".into(),
+            dest_dir: out_dir.path().to_path_buf(),
+            auto_extract: false,
+        })
+        .unwrap();
+    let dl_id = db
+        .add_download(&NewDownload {
+            package_id: pkg_id,
+            url: server.url("/resume.bin"),
+            filename: "resume.bin".into(),
+            backend: BackendKind::HttpSegmented,
+            state: DownloadState::Queued,
+            total_bytes: None,
+        })
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let cancel_soon = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        cancel_soon.cancel();
+    });
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let res = HttpSegmentedBackend::new()
+        .run(
+            TransferRequest {
+                id: dl_id,
+                url: server.url("/resume.bin"),
+                dest_dir: out_dir.path().to_path_buf(),
+                filename: None,
+                max_connections: 2,
+                min_split_bytes: 1_048_576,
+                ephemeral_headers: None,
+            },
+            TransferContext::new(db.clone(), SpeedLimiter::new(None), cancel, tx),
+        )
+        .await;
+    assert!(matches!(res, Err(TransferError::Cancelled)));
+    drop(db);
+
+    let resume_status = Command::new(bin)
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "resume",
+            &dl_id.0.to_string(),
+        ])
+        .status()
+        .unwrap();
+    assert!(resume_status.success());
+
+    let downloaded = std::fs::read(out_dir.path().join("resume.bin")).unwrap();
+    assert_eq!(Sha256::digest(&downloaded), Sha256::digest(&payload));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cli_error_exits_and_speed_limit() {
+    let bin = env!("CARGO_BIN_EXE_observerdl-cli");
+    let data_dir = tempdir().unwrap();
+
+    // Missing subcommand and missing --check must exit non-zero.
+    let no_args = Command::new(bin)
+        .args(["--data-dir", data_dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!no_args.status.success());
+
+    // Unsupported URL scheme must exit non-zero.
+    let out_dir = tempdir().unwrap();
+    let bad_url = Command::new(bin)
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "download",
+            "ftp://example.invalid/file.bin",
+            "--output-dir",
+            out_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_url.status.success());
+
+    // Resuming a non-existent download ID must exit non-zero.
+    let missing_resume = Command::new(bin)
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "resume",
+            "9999",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_resume.status.success());
+
+    // Speed-limited download completes with exact SHA-256.
+    let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+    let server = MockHttpServer::start(MockServerConfig {
+        body: payload.clone(),
+        support_ranges: true,
+        ..Default::default()
+    })
+    .await;
+
+    let limited = Command::new(bin)
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().unwrap(),
+            "download",
+            &server.url("/throttled.bin"),
+            "--output-dir",
+            out_dir.path().to_str().unwrap(),
+            "--connections",
+            "2",
+            "--speed-limit-kbps",
+            "1024",
+        ])
+        .status()
+        .unwrap();
+    assert!(limited.success());
+
+    let downloaded = std::fs::read(out_dir.path().join("throttled.bin")).unwrap();
+    assert_eq!(Sha256::digest(&downloaded), Sha256::digest(&payload));
+}
