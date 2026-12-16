@@ -1,0 +1,33 @@
+filters:
+  and:
+    - 'file.inFolder("02-Resolvers")'
+    - 'file.ext == "md"'
+
+properties:
+  file.name:
+    displayName: "Hoster"
+  note.implementation:
+    displayName: "Implementation"
+  note.milestone:
+    displayName: "Milestone"
+  note.status:
+    displayName: "Status"
+  note.last_verified:
+    displayName: "Last Verified"
+  note.quirks:
+    displayName: "Quirks"
+
+views:
+  - type: table
+    name: "v1 Resolvers"
+    sort:
+      - property: note.milestone
+        direction: ASC
+      - property: file.name
+        direction: ASC
+    order:
+      - file.name
+      - implementation
+      - milestone
+      - status
+      - quirks

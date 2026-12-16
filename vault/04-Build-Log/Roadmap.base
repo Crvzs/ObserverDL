@@ -1,0 +1,26 @@
+filters:
+  and:
+    - 'file.inFolder("04-Build-Log")'
+    - 'note.type == "milestone"'
+
+properties:
+  note.milestone:
+    displayName: "Milestone"
+  file.name:
+    displayName: "Focus"
+  note.status:
+    displayName: "Status"
+  note.plan:
+    displayName: "Plan"
+
+views:
+  - type: table
+    name: "v1 Roadmap"
+    sort:
+      - property: note.milestone
+        direction: ASC
+    order:
+      - milestone
+      - file.name
+      - status
+      - plan

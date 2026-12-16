@@ -1,0 +1,7 @@
+/target
+dist/
+vault/.obsidian/workspace.json
+vault/.obsidian/workspace-mobile.json
+*.part
+*.db-wal
+*.db-shm
