@@ -2,6 +2,8 @@
 
 pub mod backend;
 pub mod http;
+pub mod netwatch;
+pub mod proxy;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testserver;
 pub mod throttle;
