@@ -291,29 +291,26 @@ fn format_redacted_url(url: &Url) -> String {
 }
 
 fn redact_raw_url(raw: &str) -> String {
-    if let Ok(parsed) = Url::parse(raw) {
-        return format_redacted_url(&parsed);
+    if raw.contains("://") {
+        if let Ok(parsed) = Url::parse(raw) {
+            if !parsed.cannot_be_a_base() {
+                return format_redacted_url(&parsed);
+            }
+        }
     }
 
-    // Best-effort authority redaction for malformed URLs so error messages never leak passwords.
-    let Some(scheme_end) = raw.find("://") else {
+    // Best-effort authority redaction for malformed or schemeless URLs so error messages never leak passwords.
+    let start = raw.find("://").map_or(0, |scheme_end| scheme_end + 3);
+    let Some(at_rel) = raw[start..].rfind('@') else {
         return raw.to_string();
     };
-    let after_scheme = scheme_end + 3;
-    let authority_end = raw[after_scheme..]
-        .find(['/', '?', '#'])
-        .map_or(raw.len(), |offset| after_scheme + offset);
-    let authority = &raw[after_scheme..authority_end];
-    let Some(at_rel) = authority.rfind('@') else {
-        return raw.to_string();
-    };
-    let userinfo = &authority[..at_rel];
+    let userinfo = &raw[start..start + at_rel];
     let Some(colon_rel) = userinfo.find(':') else {
         return raw.to_string();
     };
 
-    let prefix_end = after_scheme + colon_rel + 1;
-    let suffix_start = after_scheme + at_rel;
+    let prefix_end = start + colon_rel + 1;
+    let suffix_start = start + at_rel;
     format!("{}<redacted>{}", &raw[..prefix_end], &raw[suffix_start..])
 }
 
@@ -332,10 +329,17 @@ mod tests {
 
     #[test]
     fn malformed_url_error_redacts_password() {
-        let err = ProxyEntry::parse("http://alice:super-secret@").unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(!msg.contains("super-secret"), "leaked password in error: {msg}");
-        assert!(msg.contains("<redacted>"));
+        for (raw, secret) in [
+            ("http://alice:super-secret@", "super-secret"),
+            ("alice:secret@127.0.0.1:1080", "secret"),
+            ("my_user:secret@127.0.0.1:1080", "secret"),
+            ("http://alice:p/ss@127.0.0.1:8080", "p/ss"),
+        ] {
+            let err = ProxyEntry::parse(raw).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(!msg.contains(secret), "leaked password in error for {raw}: {msg}");
+            assert!(msg.contains("<redacted>"), "missing <redacted> in error for {raw}: {msg}");
+        }
     }
 
     #[test]
