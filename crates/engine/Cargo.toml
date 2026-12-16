@@ -24,11 +24,14 @@ percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "deflate", "socks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sevenz-rust2 = { version = "0.27", features = ["aes256"] }
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
+unrar = "0.5"
 url = "2"
+zip = { version = "9", default-features = false, features = ["deflate", "bzip2", "aes-crypto", "zstd"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -42,6 +45,8 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 axum = "0.8"
+crc32fast = "1"
+sevenz-rust2 = { version = "0.27", features = ["compress", "aes256"] }
 tempfile = "3"
 
 [[test]]

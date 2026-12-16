@@ -1,5 +1,6 @@
 //! ObserverDL transfer engine (HTTP segmented downloads, Mega protocol, proxy pool).
 
+pub mod archive;
 pub mod backend;
 pub mod http;
 pub mod mega;
