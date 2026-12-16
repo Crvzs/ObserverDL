@@ -1,0 +1,200 @@
+//! Filename sanitization, path-traversal prevention, Windows long-path handling, and collision resolution.
+
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::bail;
+
+const WINDOWS_LONG_PATH_THRESHOLD: usize = 240;
+
+fn is_forbidden_filename_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+    ) || ('\x00'..='\x1F').contains(&ch)
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let trimmed = stem.trim_end_matches(' ');
+    let upper = trimmed.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitizes an untrusted filename for safe storage on Windows and POSIX filesystems.
+pub fn sanitize_filename(raw: &str) -> String {
+    let mut no_dotdot = raw.to_string();
+    while no_dotdot.contains("..") {
+        no_dotdot = no_dotdot.replace("..", "");
+    }
+
+    let mut cleaned: String = no_dotdot
+        .chars()
+        .map(|ch| {
+            if is_forbidden_filename_char(ch) {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+
+    let trimmed = cleaned.trim_end_matches([' ', '.']);
+    cleaned = trimmed.to_string();
+
+    if cleaned.is_empty() {
+        return "download".to_string();
+    }
+
+    let stem = cleaned.split('.').next().unwrap_or("");
+    if is_windows_reserved_stem(stem) {
+        return format!("_{cleaned}");
+    }
+
+    cleaned
+}
+
+/// Resolves a relative path inside `base_dir`, rejecting traversal or rooted paths and sanitizing segments.
+pub fn resolve_safe_child_path(base_dir: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+    if relative.contains('\0') {
+        bail!("path contains NUL byte");
+    }
+
+    let mut resolved = base_dir.to_path_buf();
+    let mut pushed_segment = false;
+
+    for component in Path::new(relative).components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                bail!("unsafe path component in relative path: {relative}");
+            }
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let seg_str = seg.to_string_lossy();
+                let sanitized = sanitize_filename(&seg_str);
+                resolved.push(sanitized);
+                pushed_segment = true;
+            }
+        }
+    }
+
+    if !pushed_segment || !resolved.starts_with(base_dir) {
+        bail!("relative path does not resolve to a safe child under base_dir: {relative}");
+    }
+
+    Ok(resolved)
+}
+
+/// Prepends `\\?\` (or `\\?\UNC\` for UNC paths) on Windows when an absolute path is >= 240 chars.
+pub fn to_windows_long_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if !path.is_absolute() {
+            return path.to_path_buf();
+        }
+        let s = path.to_string_lossy();
+        if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+            return path.to_path_buf();
+        }
+        if s.len() < WINDOWS_LONG_PATH_THRESHOLD {
+            return path.to_path_buf();
+        }
+        if let Some(unc_tail) = s.strip_prefix(r"\\") {
+            return PathBuf::from(format!(r"\\?\UNC\{unc_tail}"));
+        }
+        PathBuf::from(format!(r"\\?\{s}"))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = WINDOWS_LONG_PATH_THRESHOLD;
+        path.to_path_buf()
+    }
+}
+
+/// Returns `path` if it does not exist, or appends ` (1)`, ` (2)`, etc. before the extension until unique.
+pub fn unique_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+
+    let parent = path.parent();
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
+
+    for n in 1u64.. {
+        let candidate_name = match &ext {
+            Some(ext) => format!("{stem} ({n}).{ext}"),
+            None => format!("{stem} ({n})"),
+        };
+        let candidate = match parent {
+            Some(p) if !p.as_os_str().is_empty() => p.join(candidate_name),
+            _ => PathBuf::from(candidate_name),
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+
+    unreachable!("u64 counter exhausted")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_unique_path_increments_cleanly() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("file.zip");
+        assert_eq!(unique_path(&first), first);
+
+        std::fs::write(&first, b"1").unwrap();
+        let second = dir.path().join("file (1).zip");
+        assert_eq!(unique_path(&first), second);
+
+        std::fs::write(&second, b"2").unwrap();
+        let third = dir.path().join("file (2).zip");
+        assert_eq!(unique_path(&first), third);
+    }
+
+    #[test]
+    fn test_windows_long_path_prefixing() {
+        let short = Path::new(r"C:\downloads\short.bin");
+        assert_eq!(to_windows_long_path(short), short);
+
+        let long_str = format!(r"C:\downloads\{}.bin", "a".repeat(250));
+        let long_path = Path::new(&long_str);
+        let converted = to_windows_long_path(long_path);
+        if cfg!(windows) {
+            assert_eq!(converted, PathBuf::from(format!(r"\\?\{long_str}")));
+            assert_eq!(to_windows_long_path(&converted), converted);
+        }
+    }
+}
