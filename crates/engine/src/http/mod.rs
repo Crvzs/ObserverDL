@@ -4,6 +4,7 @@ pub mod probe;
 pub mod scheduler;
 pub mod writer;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,36 +21,93 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::backend::{TransferBackend, TransferContext, TransferError, TransferEvent, TransferRequest};
+use crate::proxy::{ProxyLease, ProxyPool};
 
-use self::probe::{apply_ephemeral_headers, probe_url, sanitize_leaf_candidate, HostConnectionCaps, ProbeResult};
+use self::probe::{
+    apply_ephemeral_headers, probe_url, probe_url_classified, sanitize_leaf_candidate,
+    HostConnectionCaps, ProbeFailure, ProbeResult,
+};
 use self::scheduler::SegmentScheduler;
 use self::writer::PartFileWriter;
 
-const MAX_IO_RETRIES_PER_SEGMENT: usize = 8;
+pub(crate) const MAX_IO_RETRIES_PER_SEGMENT: usize = 8;
 const MAX_THROTTLE_RETRIES_TOTAL: usize = 32;
 const MAX_REMOTE_RESTARTS: usize = 2;
-const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Builds a `reqwest::Client` configured for raw byte-range transfers (`no_gzip` + `no_deflate`).
+pub(crate) fn build_transfer_client(proxy: Option<&ProxyLease>) -> Result<reqwest::Client, TransferError> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .no_gzip()
+        .no_deflate();
+    if let Some(lease) = proxy {
+        let reqwest_proxy = lease
+            .to_reqwest_proxy()
+            .map_err(|err| TransferError::Network(format!("invalid proxy configuration: {err}")))?;
+        builder = builder.proxy(reqwest_proxy);
+    }
+    builder
+        .build()
+        .map_err(|err| TransferError::Network(format!("failed to build HTTP client: {err}")))
+}
+
+/// Thread-safe cache of `reqwest::Client` instances keyed by [`ProxyPool`] slot ID.
+#[derive(Debug, Default)]
+pub(crate) struct ProxyClientCache {
+    clients: Mutex<HashMap<usize, reqwest::Client>>,
+}
+
+impl ProxyClientCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get_or_build(&self, lease: &ProxyLease) -> Result<reqwest::Client, TransferError> {
+        {
+            let guard = self
+                .clients
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(client) = guard.get(&lease.id()) {
+                return Ok(client.clone());
+            }
+        }
+
+        let built = build_transfer_client(Some(lease))?;
+        let mut guard = self
+            .clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(guard.entry(lease.id()).or_insert(built).clone())
+    }
+}
 
 /// HTTP/HTTPS transfer backend supporting dynamic range splitting, adaptive host
-/// connection capping, `If-Range` validation, and crash-safe `.part` persistence.
+/// connection capping, `If-Range` validation, optional BYO proxy rotation, and crash-safe `.part` persistence.
 pub struct HttpSegmentedBackend {
     client: reqwest::Client,
+    proxy_clients: Arc<ProxyClientCache>,
+    proxy_pool: Option<Arc<ProxyPool>>,
     host_caps: Arc<HostConnectionCaps>,
 }
 
 impl HttpSegmentedBackend {
-    /// Creates a new [`HttpSegmentedBackend`] with a shared connection pool and host cap table.
+    /// Creates a new [`HttpSegmentedBackend`] without a proxy pool.
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .no_gzip()
-            .no_deflate()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        Self::with_proxy_pool(None)
+    }
+
+    /// Creates an [`HttpSegmentedBackend`] that optionally routes requests through `pool`
+    /// (typically gated by `Settings::proxy_pool_apply_to_http`).
+    pub fn with_proxy_pool(pool: Option<Arc<ProxyPool>>) -> Self {
+        let client = build_transfer_client(None).unwrap_or_else(|_| reqwest::Client::new());
 
         Self {
             client,
+            proxy_clients: Arc::new(ProxyClientCache::new()),
+            proxy_pool: pool,
             host_caps: Arc::new(HostConnectionCaps::new()),
         }
     }
@@ -139,7 +197,7 @@ impl HttpSegmentedBackend {
                 None => tokio::select! {
                     biased;
                     _ = ctx.cancel.cancelled() => return Err(TransferError::Cancelled),
-                    res = probe_url(&self.client, &req.url, req.ephemeral_headers.as_ref()) => res?,
+                    res = self.probe_with_optional_proxy(req) => res?,
                 },
             };
 
@@ -268,7 +326,7 @@ impl HttpSegmentedBackend {
                             let new_probe = tokio::select! {
                                 biased;
                                 _ = ctx.cancel.cancelled() => return Err(TransferError::Cancelled),
-                                res = probe_url(&self.client, &req.url, req.ephemeral_headers.as_ref()) => res?,
+                                res = self.probe_with_optional_proxy(req) => res?,
                             };
                             let unchanged = new_probe.etag == probe.etag
                                 && new_probe.last_modified == probe.last_modified
@@ -373,11 +431,15 @@ impl HttpSegmentedBackend {
         let internal_cancel = CancellationToken::new();
         let pool_live = Arc::new(Mutex::new(initial_workers));
         let throttle_retries = Arc::new(AtomicUsize::new(0));
+        let last_proxy_error = Arc::new(Mutex::new(None));
 
         let mut join_set: JoinSet<Result<(), WorkerFailure>> = JoinSet::new();
         for _ in 0..initial_workers {
             let worker_ctx = WorkerParams {
                 client: self.client.clone(),
+                proxy_clients: Arc::clone(&self.proxy_clients),
+                proxy_pool: self.proxy_pool.clone(),
+                last_proxy_error: Arc::clone(&last_proxy_error),
                 url: req.url.clone(),
                 host: host.clone(),
                 ephemeral_headers: req.ephemeral_headers.clone(),
@@ -481,6 +543,37 @@ impl HttpSegmentedBackend {
         Ok(SegmentedOutcome::Completed)
     }
 
+    async fn probe_with_optional_proxy(
+        &self,
+        req: &TransferRequest,
+    ) -> Result<ProbeResult, TransferError> {
+        let Some(pool) = self.proxy_pool.as_ref().filter(|p| !p.is_empty()) else {
+            return probe_url(&self.client, &req.url, req.ephemeral_headers.as_ref()).await;
+        };
+
+        let max_attempts = pool.len().saturating_mul(2).max(1);
+        let mut last_err: Option<TransferError> = None;
+        for _ in 0..max_attempts {
+            let Some(lease) = pool.acquire() else {
+                return Err(last_err.unwrap_or(TransferError::QuotaExceeded));
+            };
+            let client = self.proxy_clients.get_or_build(&lease)?;
+            match probe_url_classified(&client, &req.url, req.ephemeral_headers.as_ref()).await {
+                Ok(probe) => {
+                    pool.report_success(lease.id());
+                    return Ok(probe);
+                }
+                Err(ProbeFailure::RetryableProxy(err)) => {
+                    pool.report_quota_or_stall(lease.id(), None);
+                    last_err = Some(err);
+                }
+                Err(ProbeFailure::Fatal(err)) => return Err(err),
+            }
+        }
+
+        Err(last_err.unwrap_or(TransferError::QuotaExceeded))
+    }
+
     async fn run_single_stream(
         &self,
         req: &TransferRequest,
@@ -489,8 +582,12 @@ impl HttpSegmentedBackend {
         writer: &PartFileWriter,
     ) -> Result<u64, TransferError> {
         let mut last_err: Option<TransferError> = None;
+        let active_pool = self.proxy_pool.as_ref().filter(|p| !p.is_empty());
+        let max_attempts = active_pool
+            .map(|p| p.len().saturating_mul(2).max(MAX_IO_RETRIES_PER_SEGMENT))
+            .unwrap_or(MAX_IO_RETRIES_PER_SEGMENT);
 
-        for attempt in 0..=MAX_IO_RETRIES_PER_SEGMENT {
+        for attempt in 0..=max_attempts {
             if ctx.cancel.is_cancelled() {
                 return Err(TransferError::Cancelled);
             }
@@ -499,22 +596,38 @@ impl HttpSegmentedBackend {
                 writer.set_len(0).map_err(|err| {
                     TransferError::Io(format!("failed to reset .part for retry: {err}"))
                 })?;
-                let backoff = backoff_duration(attempt - 1);
-                tokio::select! {
-                    biased;
-                    _ = ctx.cancel.cancelled() => return Err(TransferError::Cancelled),
-                    _ = tokio::time::sleep(backoff) => {}
+                if active_pool.is_none() {
+                    let backoff = backoff_duration(attempt - 1);
+                    tokio::select! {
+                        biased;
+                        _ = ctx.cancel.cancelled() => return Err(TransferError::Cancelled),
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
                 }
             }
+
+            let (req_client, active_lease) = if let Some(pool) = active_pool {
+                let Some(lease) = pool.acquire() else {
+                    return Err(last_err.unwrap_or(TransferError::QuotaExceeded));
+                };
+                let client = self.proxy_clients.get_or_build(&lease)?;
+                (client, Some(lease))
+            } else {
+                (self.client.clone(), None)
+            };
 
             let resp = tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => return Err(TransferError::Cancelled),
-                res = apply_ephemeral_headers(self.client.get(&req.url), req.ephemeral_headers.as_ref()).send() => {
+                res = apply_ephemeral_headers(req_client.get(&req.url), req.ephemeral_headers.as_ref()).send() => {
                     match res {
                         Ok(r) => r,
                         Err(err) => {
-                            last_err = Some(TransferError::Network(format!("stream request failed: {err}")));
+                            let net_err = TransferError::Network(format!("stream request failed: {err}"));
+                            if let (Some(pool), Some(lease)) = (active_pool, active_lease.as_ref()) {
+                                pool.report_quota_or_stall(lease.id(), None);
+                            }
+                            last_err = Some(net_err);
                             continue;
                         }
                     }
@@ -522,6 +635,14 @@ impl HttpSegmentedBackend {
             };
 
             let status = resp.status();
+            if status.as_u16() == 509 {
+                if let (Some(pool), Some(lease)) = (active_pool, active_lease.as_ref()) {
+                    pool.report_quota_or_stall(lease.id(), None);
+                    last_err = Some(TransferError::QuotaExceeded);
+                    continue;
+                }
+                return Err(TransferError::QuotaExceeded);
+            }
             if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 return Err(TransferError::AuthRequired {
                     status: status.as_u16(),
@@ -531,10 +652,16 @@ impl HttpSegmentedBackend {
                 status,
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
             ) {
+                if let (Some(pool), Some(lease)) = (active_pool, active_lease.as_ref()) {
+                    pool.report_quota_or_stall(lease.id(), None);
+                }
                 last_err = Some(TransferError::Network(format!("HTTP {status}")));
                 continue;
             }
             if status.is_server_error() {
+                if let (Some(pool), Some(lease)) = (active_pool, active_lease.as_ref()) {
+                    pool.report_quota_or_stall(lease.id(), None);
+                }
                 last_err = Some(TransferError::Network(format!("HTTP {status}")));
                 continue;
             }
@@ -542,6 +669,9 @@ impl HttpSegmentedBackend {
                 return Err(TransferError::Network(format!(
                     "unexpected HTTP {status} during stream"
                 )));
+            }
+            if let (Some(pool), Some(lease)) = (active_pool, active_lease.as_ref()) {
+                pool.report_success(lease.id());
             }
 
             let mut offset = 0u64;
@@ -609,11 +739,17 @@ impl HttpSegmentedBackend {
             }
 
             if stream_failed {
+                if let (Some(pool), Some(lease)) = (active_pool, active_lease.as_ref()) {
+                    pool.report_quota_or_stall(lease.id(), None);
+                }
                 continue;
             }
 
             if let Some(expected) = probe.total_bytes {
                 if offset < expected {
+                    if let (Some(pool), Some(lease)) = (active_pool, active_lease.as_ref()) {
+                        pool.report_quota_or_stall(lease.id(), None);
+                    }
                     last_err = Some(TransferError::Network(format!(
                         "stream ended prematurely at {offset} of {expected} bytes"
                     )));
@@ -649,6 +785,9 @@ impl HttpSegmentedBackend {
 
 struct WorkerParams {
     client: reqwest::Client,
+    proxy_clients: Arc<ProxyClientCache>,
+    proxy_pool: Option<Arc<ProxyPool>>,
+    last_proxy_error: Arc<Mutex<Option<TransferError>>>,
     url: String,
     host: String,
     ephemeral_headers: Option<observerdl_core::model::EphemeralRequestHeaders>,
@@ -665,6 +804,7 @@ struct WorkerParams {
 
 async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
     let mut io_failures_on_segment = 0usize;
+    let mut proxy_rotations_on_segment = 0usize;
     let mut last_seg_index: Option<u32> = None;
 
     loop {
@@ -686,6 +826,7 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
 
         if last_seg_index != Some(work.index) {
             io_failures_on_segment = 0;
+            proxy_rotations_on_segment = 0;
             last_seg_index = Some(work.index);
         }
 
@@ -696,8 +837,29 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
             continue;
         }
 
+        let active_pool = params.proxy_pool.as_ref().filter(|p| !p.is_empty());
+        let (req_client, active_lease) = if let Some(pool) = active_pool {
+            let Some(lease) = pool.acquire() else {
+                params.scheduler.requeue_remaining(work.index);
+                let fallback = params
+                    .last_proxy_error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .unwrap_or(TransferError::QuotaExceeded);
+                return Err(WorkerFailure::Fatal(fallback));
+            };
+            let client = params.proxy_clients.get_or_build(&lease).map_err(|err| {
+                params.scheduler.requeue_remaining(work.index);
+                WorkerFailure::Fatal(err)
+            })?;
+            (client, Some(lease))
+        } else {
+            (params.client.clone(), None)
+        };
+
         let mut req_builder = apply_ephemeral_headers(
-            params.client.get(&params.url),
+            req_client.get(&params.url),
             params.ephemeral_headers.as_ref(),
         )
         .header(RANGE, format!("bytes={current_offset}-{current_end}"));
@@ -720,20 +882,40 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
                 Ok(r) => r,
                 Err(err) => {
                     params.scheduler.requeue_remaining(work.index);
-                    io_failures_on_segment += 1;
-                    if io_failures_on_segment > MAX_IO_RETRIES_PER_SEGMENT {
-                        return Err(WorkerFailure::Fatal(TransferError::Network(format!(
-                            "segment {} request failed: {err}",
-                            work.index
-                        ))));
-                    }
-                    sleep_with_cancel(&params, backoff_duration(io_failures_on_segment - 1)).await;
+                    let net_err = TransferError::Network(format!(
+                        "segment {} request failed: {err}",
+                        work.index
+                    ));
+                    handle_http_retry_or_proxy_rotate(
+                        &params,
+                        active_pool,
+                        active_lease.as_ref(),
+                        &mut io_failures_on_segment,
+                        &mut proxy_rotations_on_segment,
+                        net_err,
+                    )
+                    .await?;
                     continue;
                 }
             }
         };
 
         let status = resp.status();
+        if status.as_u16() == 509 {
+            params.scheduler.requeue_remaining(work.index);
+            if let (Some(pool), Some(lease)) = (active_pool, active_lease.as_ref()) {
+                rotate_http_proxy_or_fail(
+                    pool,
+                    lease,
+                    &params.last_proxy_error,
+                    &mut proxy_rotations_on_segment,
+                    TransferError::QuotaExceeded,
+                )?;
+                continue;
+            }
+            return Err(WorkerFailure::Fatal(TransferError::QuotaExceeded));
+        }
+
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             params.scheduler.requeue_remaining(work.index);
             return Err(WorkerFailure::Fatal(TransferError::AuthRequired {
@@ -745,6 +927,18 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
             status,
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
         ) {
+            if let (Some(pool), Some(lease)) = (active_pool, active_lease.as_ref()) {
+                params.scheduler.requeue_remaining(work.index);
+                rotate_http_proxy_or_fail(
+                    pool,
+                    lease,
+                    &params.last_proxy_error,
+                    &mut proxy_rotations_on_segment,
+                    TransferError::Network(format!("HTTP {status} via proxy")),
+                )?;
+                continue;
+            }
+
             let new_cap = params.host_caps.record_throttle(&params.host);
             params.scheduler.requeue_remaining(work.index);
             let retry_num = params.throttle_retries.fetch_add(1, Ordering::SeqCst) + 1;
@@ -770,7 +964,7 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
                 return Ok(());
             }
 
-            sleep_with_cancel(&params, backoff_duration((retry_num - 1).min(4))).await;
+            sleep_with_cancel(&params.parent_cancel, &params.internal_cancel, backoff_duration((retry_num - 1).min(4))).await;
             continue;
         }
 
@@ -781,14 +975,19 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
 
         if status.is_server_error() {
             params.scheduler.requeue_remaining(work.index);
-            io_failures_on_segment += 1;
-            if io_failures_on_segment > MAX_IO_RETRIES_PER_SEGMENT {
-                return Err(WorkerFailure::Fatal(TransferError::Network(format!(
-                    "segment {} returned HTTP {status}",
-                    work.index
-                ))));
-            }
-            sleep_with_cancel(&params, backoff_duration(io_failures_on_segment - 1)).await;
+            let err = TransferError::Network(format!(
+                "segment {} returned HTTP {status}",
+                work.index
+            ));
+            handle_http_retry_or_proxy_rotate(
+                &params,
+                active_pool,
+                active_lease.as_ref(),
+                &mut io_failures_on_segment,
+                &mut proxy_rotations_on_segment,
+                err,
+            )
+            .await?;
             continue;
         }
 
@@ -800,8 +999,11 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
             ))));
         }
 
+        if let (Some(pool), Some(lease)) = (active_pool, active_lease.as_ref()) {
+            pool.report_success(lease.id());
+        }
+
         let mut stream = resp.bytes_stream();
-        let mut retry_needed = false;
 
         loop {
             let item = tokio::select! {
@@ -822,14 +1024,19 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
                     let end_limit = work.end_byte.load(Ordering::SeqCst);
                     if current_offset <= end_limit {
                         params.scheduler.requeue_remaining(work.index);
-                        io_failures_on_segment += 1;
-                        if io_failures_on_segment > MAX_IO_RETRIES_PER_SEGMENT {
-                            return Err(WorkerFailure::Fatal(TransferError::Network(format!(
-                                "segment {} truncated at byte {current_offset} (expected {end_limit})",
-                                work.index
-                            ))));
-                        }
-                        retry_needed = true;
+                        let err = TransferError::Network(format!(
+                            "segment {} truncated at byte {current_offset} (expected {end_limit})",
+                            work.index
+                        ));
+                        handle_http_retry_or_proxy_rotate(
+                            &params,
+                            active_pool,
+                            active_lease.as_ref(),
+                            &mut io_failures_on_segment,
+                            &mut proxy_rotations_on_segment,
+                            err,
+                        )
+                        .await?;
                     } else {
                         params.scheduler.mark_done(work.index);
                     }
@@ -837,14 +1044,19 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
                 }
                 Some(Err(err)) => {
                     params.scheduler.requeue_remaining(work.index);
-                    io_failures_on_segment += 1;
-                    if io_failures_on_segment > MAX_IO_RETRIES_PER_SEGMENT {
-                        return Err(WorkerFailure::Fatal(TransferError::Network(format!(
-                            "segment {} stream dropped: {err}",
-                            work.index
-                        ))));
-                    }
-                    retry_needed = true;
+                    let net_err = TransferError::Network(format!(
+                        "segment {} stream dropped: {err}",
+                        work.index
+                    ));
+                    handle_http_retry_or_proxy_rotate(
+                        &params,
+                        active_pool,
+                        active_lease.as_ref(),
+                        &mut io_failures_on_segment,
+                        &mut proxy_rotations_on_segment,
+                        net_err,
+                    )
+                    .await?;
                     break;
                 }
                 Some(Ok(chunk)) => {
@@ -897,18 +1109,71 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
                 }
             }
         }
-
-        if retry_needed {
-            sleep_with_cancel(&params, backoff_duration(io_failures_on_segment - 1)).await;
-        }
     }
 }
 
-async fn sleep_with_cancel(params: &WorkerParams, duration: Duration) {
+fn rotate_http_proxy_or_fail(
+    pool: &ProxyPool,
+    lease: &ProxyLease,
+    last_proxy_error: &Mutex<Option<TransferError>>,
+    proxy_rotations: &mut usize,
+    err: TransferError,
+) -> Result<(), WorkerFailure> {
+    pool.report_quota_or_stall(lease.id(), None);
+    *last_proxy_error
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(err.clone());
+    *proxy_rotations += 1;
+    let max_rotations = pool
+        .len()
+        .saturating_mul(2)
+        .max(MAX_IO_RETRIES_PER_SEGMENT);
+    if *proxy_rotations > max_rotations {
+        return Err(WorkerFailure::Fatal(err));
+    }
+    Ok(())
+}
+
+async fn handle_http_retry_or_proxy_rotate(
+    params: &WorkerParams,
+    active_pool: Option<&Arc<ProxyPool>>,
+    active_lease: Option<&ProxyLease>,
+    io_failures: &mut usize,
+    proxy_rotations: &mut usize,
+    err: TransferError,
+) -> Result<(), WorkerFailure> {
+    if let (Some(pool), Some(lease)) = (active_pool, active_lease) {
+        return rotate_http_proxy_or_fail(
+            pool,
+            lease,
+            &params.last_proxy_error,
+            proxy_rotations,
+            err,
+        );
+    }
+
+    *io_failures += 1;
+    if *io_failures > MAX_IO_RETRIES_PER_SEGMENT {
+        return Err(WorkerFailure::Fatal(err));
+    }
+    sleep_with_cancel(
+        &params.parent_cancel,
+        &params.internal_cancel,
+        backoff_duration(*io_failures - 1),
+    )
+    .await;
+    Ok(())
+}
+
+pub(crate) async fn sleep_with_cancel(
+    parent_cancel: &CancellationToken,
+    internal_cancel: &CancellationToken,
+    duration: Duration,
+) {
     tokio::select! {
         biased;
-        _ = params.parent_cancel.cancelled() => {}
-        _ = params.internal_cancel.cancelled() => {}
+        _ = parent_cancel.cancelled() => {}
+        _ = internal_cancel.cancelled() => {}
         _ = tokio::time::sleep(duration) => {}
     }
 }
@@ -928,12 +1193,12 @@ fn select_if_range_validator(probe: &ProbeResult) -> Option<String> {
         .or_else(|| probe.last_modified.clone())
 }
 
-fn backoff_duration(attempt: usize) -> Duration {
+pub(crate) fn backoff_duration(attempt: usize) -> Duration {
     let shift = attempt.min(5) as u32;
     Duration::from_millis(50u64.saturating_mul(1u64 << shift)).min(Duration::from_secs(2))
 }
 
-fn flush_and_checkpoint(
+pub(crate) fn flush_and_checkpoint(
     id: observerdl_core::model::DownloadId,
     ctx: &TransferContext,
     writer: &PartFileWriter,

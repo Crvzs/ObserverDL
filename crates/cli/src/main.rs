@@ -296,6 +296,9 @@ async fn execute_transfer(
                 TransferEvent::Paused => {
                     println!("Paused cleanly.");
                 }
+                TransferEvent::PausedQuota => {
+                    println!("Paused due to host quota (509); waiting for IP change or proxy.");
+                }
                 TransferEvent::Failed(err) => {
                     eprintln!("Failed: {err}");
                 }

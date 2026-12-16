@@ -55,3 +55,7 @@ required-features = ["test-utils"]
 [[test]]
 name = "mega_crypto_and_api"
 required-features = ["test-utils"]
+
+[[test]]
+name = "mega_engine"
+required-features = ["test-utils"]

@@ -446,13 +446,13 @@ fn build_chunked_stream(
     })
 }
 
-enum RangeDecision {
+pub(crate) enum RangeDecision {
     Satisfiable { start: u64, end: u64 },
     Unsatisfiable,
     Ignore,
 }
 
-fn parse_byte_range(header: &str, total_len: u64) -> RangeDecision {
+pub(crate) fn parse_byte_range(header: &str, total_len: u64) -> RangeDecision {
     let Some(spec) = header.trim().strip_prefix("bytes=") else {
         return RangeDecision::Ignore;
     };

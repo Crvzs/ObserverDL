@@ -115,25 +115,51 @@ pub(crate) fn apply_ephemeral_headers(
     req
 }
 
+/// Outcome classification for [`probe_url_classified`] so proxy callers only bench
+/// proxies on transport failures or quota/gateway errors rather than origin 404s.
+pub(crate) enum ProbeFailure {
+    RetryableProxy(TransferError),
+    Fatal(TransferError),
+}
+
 /// Probes `url` using `HEAD`, falling back to `GET` with `Range: bytes=0-0` when needed.
 pub async fn probe_url(
     client: &reqwest::Client,
     url: &str,
     ephemeral_headers: Option<&EphemeralRequestHeaders>,
 ) -> Result<ProbeResult, TransferError> {
+    probe_url_classified(client, url, ephemeral_headers)
+        .await
+        .map_err(|failure| match failure {
+            ProbeFailure::RetryableProxy(err) | ProbeFailure::Fatal(err) => err,
+        })
+}
+
+pub(crate) async fn probe_url_classified(
+    client: &reqwest::Client,
+    url: &str,
+    ephemeral_headers: Option<&EphemeralRequestHeaders>,
+) -> Result<ProbeResult, ProbeFailure> {
     let head_resp = apply_ephemeral_headers(client.head(url), ephemeral_headers)
         .send()
         .await
-        .map_err(|err| TransferError::Network(format!("HEAD probe failed: {err}")))?;
+        .map_err(|err| {
+            ProbeFailure::RetryableProxy(TransferError::Network(format!(
+                "HEAD probe failed: {err}"
+            )))
+        })?;
 
     let head_status = head_resp.status();
     if matches!(
         head_status,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
     ) {
-        return Err(TransferError::AuthRequired {
+        return Err(ProbeFailure::Fatal(TransferError::AuthRequired {
             status: head_status.as_u16(),
-        });
+        }));
+    }
+    if head_status.as_u16() == 509 {
+        return Err(ProbeFailure::RetryableProxy(TransferError::QuotaExceeded));
     }
 
     let need_range_fallback = matches!(
@@ -145,9 +171,12 @@ pub async fn probe_url(
 
     if !need_range_fallback {
         if !head_status.is_success() {
-            return Err(TransferError::Network(format!(
-                "HEAD probe returned HTTP {head_status}"
-            )));
+            let err = TransferError::Network(format!("HEAD probe returned HTTP {head_status}"));
+            return Err(if head_status.is_server_error() {
+                ProbeFailure::RetryableProxy(err)
+            } else {
+                ProbeFailure::Fatal(err)
+            });
         }
         return Ok(extract_probe_result(&head_resp, url, false));
     }
@@ -159,25 +188,35 @@ pub async fn probe_url(
         .header(RANGE, "bytes=0-0")
         .send()
         .await
-        .map_err(|err| TransferError::Network(format!("GET probe failed: {err}")))?;
+        .map_err(|err| {
+            ProbeFailure::RetryableProxy(TransferError::Network(format!(
+                "GET probe failed: {err}"
+            )))
+        })?;
 
     let get_status = get_resp.status();
     if matches!(
         get_status,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
     ) {
-        return Err(TransferError::AuthRequired {
+        return Err(ProbeFailure::Fatal(TransferError::AuthRequired {
             status: get_status.as_u16(),
-        });
+        }));
+    }
+    if get_status.as_u16() == 509 {
+        return Err(ProbeFailure::RetryableProxy(TransferError::QuotaExceeded));
     }
 
     if get_status != StatusCode::PARTIAL_CONTENT
         && get_status != StatusCode::RANGE_NOT_SATISFIABLE
         && !get_status.is_success()
     {
-        return Err(TransferError::Network(format!(
-            "GET probe returned HTTP {get_status}"
-        )));
+        let err = TransferError::Network(format!("GET probe returned HTTP {get_status}"));
+        return Err(if get_status.is_server_error() {
+            ProbeFailure::RetryableProxy(err)
+        } else {
+            ProbeFailure::Fatal(err)
+        });
     }
 
     let result = extract_probe_result(&get_resp, url, true);

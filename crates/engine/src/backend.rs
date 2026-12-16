@@ -56,6 +56,8 @@ pub enum TransferEvent {
     },
     /// Transfer paused cleanly via cancellation token.
     Paused,
+    /// Transfer paused due to host bandwidth/quota limits (e.g. Mega 509) without a healthy proxy.
+    PausedQuota,
     /// Transfer terminated with a fatal or retry-exhausted error.
     Failed(TransferError),
 }
