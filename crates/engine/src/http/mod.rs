@@ -43,6 +43,8 @@ impl HttpSegmentedBackend {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::limited(10))
+            .no_gzip()
+            .no_deflate()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -62,6 +64,7 @@ impl Default for HttpSegmentedBackend {
 #[derive(Debug)]
 enum SegmentedOutcome {
     Completed,
+    RangeIgnored,
     RemoteChanged,
 }
 
@@ -128,12 +131,16 @@ impl HttpSegmentedBackend {
             .map_err(|err| TransferError::Io(format!("failed to load saved segments: {err}")))?;
 
         let mut force_fresh = false;
+        let mut next_probe: Option<ProbeResult> = None;
 
         for restart_idx in 0..=MAX_REMOTE_RESTARTS {
-            let probe = tokio::select! {
-                biased;
-                _ = ctx.cancel.cancelled() => return Err(TransferError::Cancelled),
-                res = probe_url(&self.client, &req.url, req.ephemeral_headers.as_ref()) => res?,
+            let probe = match next_probe.take() {
+                Some(p) => p,
+                None => tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => return Err(TransferError::Cancelled),
+                    res = probe_url(&self.client, &req.url, req.ephemeral_headers.as_ref()) => res?,
+                },
             };
 
             let _ = ctx.events.send(TransferEvent::Probed {
@@ -153,12 +160,16 @@ impl HttpSegmentedBackend {
             let final_path = req.dest_dir.join(&filename);
             let part_path = req.dest_dir.join(format!("{filename}.part"));
 
+            let part_len_matches = probe.total_bytes.is_some_and(|total_bytes| {
+                std::fs::metadata(to_windows_long_path(&part_path))
+                    .is_ok_and(|m| m.is_file() && m.len() == total_bytes)
+            });
+
             let can_resume = !force_fresh
                 && restart_idx == 0
                 && !saved_segments.is_empty()
                 && probe.supports_ranges
-                && probe.total_bytes.is_some()
-                && to_windows_long_path(&part_path).exists()
+                && part_len_matches
                 && existing_dl.as_ref().is_some_and(|rec| {
                     rec.filename == filename
                         && rec.total_bytes == probe.total_bytes
@@ -191,7 +202,7 @@ impl HttpSegmentedBackend {
             let writer = Arc::new(writer);
 
             ctx.db
-                .update_download_metadata(
+                .replace_download_probe_metadata(
                     req.id,
                     probe.total_bytes,
                     probe.etag.as_deref(),
@@ -245,11 +256,37 @@ impl HttpSegmentedBackend {
                                 .finish_transfer(req, ctx, &part_path, &final_path, total_bytes)
                                 .await;
                         }
+                        SegmentedOutcome::RangeIgnored => {
+                            ctx.db.save_segments(req.id, &[], 0).map_err(|err| {
+                                TransferError::Io(format!("failed to reset segments: {err}"))
+                            })?;
+                            writer.set_len(0).map_err(|err| {
+                                TransferError::Io(format!("failed to reset .part file: {err}"))
+                            })?;
+                        }
                         SegmentedOutcome::RemoteChanged => {
-                            drop(writer);
-                            let _ = ctx.db.save_segments(req.id, &[], 0);
-                            force_fresh = true;
-                            continue;
+                            let new_probe = tokio::select! {
+                                biased;
+                                _ = ctx.cancel.cancelled() => return Err(TransferError::Cancelled),
+                                res = probe_url(&self.client, &req.url, req.ephemeral_headers.as_ref()) => res?,
+                            };
+                            let unchanged = new_probe.etag == probe.etag
+                                && new_probe.last_modified == probe.last_modified
+                                && new_probe.total_bytes == probe.total_bytes;
+                            if unchanged {
+                                ctx.db.save_segments(req.id, &[], 0).map_err(|err| {
+                                    TransferError::Io(format!("failed to reset segments: {err}"))
+                                })?;
+                                writer.set_len(0).map_err(|err| {
+                                    TransferError::Io(format!("failed to reset .part file: {err}"))
+                                })?;
+                            } else {
+                                drop(writer);
+                                let _ = ctx.db.save_segments(req.id, &[], 0);
+                                force_fresh = true;
+                                next_probe = Some(new_probe);
+                                continue;
+                            }
                         }
                     }
                 }
@@ -332,7 +369,7 @@ impl HttpSegmentedBackend {
             return Ok(SegmentedOutcome::Completed);
         }
 
-        let if_range = probe.etag.clone().or_else(|| probe.last_modified.clone());
+        let if_range = select_if_range_validator(probe);
         let internal_cancel = CancellationToken::new();
         let pool_live = Arc::new(Mutex::new(initial_workers));
         let throttle_retries = Arc::new(AtomicUsize::new(0));
@@ -422,7 +459,13 @@ impl HttpSegmentedBackend {
 
         if let Some(err) = first_error {
             return match err {
-                WorkerFailure::RemoteChanged => Ok(SegmentedOutcome::RemoteChanged),
+                WorkerFailure::RemoteChanged => {
+                    if if_range.is_none() {
+                        Ok(SegmentedOutcome::RangeIgnored)
+                    } else {
+                        Ok(SegmentedOutcome::RemoteChanged)
+                    }
+                }
                 WorkerFailure::Fatal(e) => Err(e),
             };
         }
@@ -870,6 +913,21 @@ async fn sleep_with_cancel(params: &WorkerParams, duration: Duration) {
     }
 }
 
+fn is_weak_etag(etag: &str) -> bool {
+    etag.trim_start()
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("w/"))
+}
+
+fn select_if_range_validator(probe: &ProbeResult) -> Option<String> {
+    probe
+        .etag
+        .as_deref()
+        .filter(|etag| !is_weak_etag(etag))
+        .map(ToString::to_string)
+        .or_else(|| probe.last_modified.clone())
+}
+
 fn backoff_duration(attempt: usize) -> Duration {
     let shift = attempt.min(5) as u32;
     Duration::from_millis(50u64.saturating_mul(1u64 << shift)).min(Duration::from_secs(2))
@@ -1020,5 +1078,487 @@ mod tests {
             db.get_download(dl).unwrap().unwrap().state,
             DownloadState::Completed
         );
+    }
+
+    #[test]
+    fn test_select_if_range_validator_excludes_weak_etags() {
+        let with_weak_only = ProbeResult {
+            filename: "a.bin".into(),
+            total_bytes: Some(100),
+            supports_ranges: true,
+            etag: Some("W/\"weak-1\"".into()),
+            last_modified: None,
+        };
+        assert_eq!(select_if_range_validator(&with_weak_only), None);
+
+        let with_lowercase_weak_and_lm = ProbeResult {
+            filename: "a.bin".into(),
+            total_bytes: Some(100),
+            supports_ranges: true,
+            etag: Some("w/\"weak-2\"".into()),
+            last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".into()),
+        };
+        assert_eq!(
+            select_if_range_validator(&with_lowercase_weak_and_lm).as_deref(),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT")
+        );
+
+        let with_strong = ProbeResult {
+            filename: "a.bin".into(),
+            total_bytes: Some(100),
+            supports_ranges: true,
+            etag: Some("\"strong-1\"".into()),
+            last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".into()),
+        };
+        assert_eq!(
+            select_if_range_validator(&with_strong).as_deref(),
+            Some("\"strong-1\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_segmented_requests_do_not_advertise_gzip_or_deflate() {
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        let server = MockHttpServer::start(MockServerConfig {
+            body: payload.clone(),
+            etag: Some("\"identity-1\"".into()),
+            support_ranges: true,
+            ..Default::default()
+        })
+        .await;
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("state.db")).unwrap());
+        let pkg = db
+            .create_package(&NewPackage {
+                name: "enc".into(),
+                dest_dir: dir.path().into(),
+                auto_extract: false,
+            })
+            .unwrap();
+        let dl = db
+            .add_download(&NewDownload {
+                package_id: pkg,
+                url: server.url("/compressible.txt"),
+                filename: "compressible.txt".into(),
+                backend: BackendKind::HttpSegmented,
+                state: DownloadState::Queued,
+                total_bytes: None,
+            })
+            .unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let final_path = HttpSegmentedBackend::new()
+            .run(
+                TransferRequest {
+                    id: dl,
+                    url: server.url("/compressible.txt"),
+                    dest_dir: dir.path().into(),
+                    filename: None,
+                    max_connections: 4,
+                    min_split_bytes: 524_288,
+                    ephemeral_headers: None,
+                },
+                TransferContext::new(db, SpeedLimiter::new(None), CancellationToken::new(), tx),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            Sha256::digest(std::fs::read(&final_path).unwrap()).as_slice(),
+            Sha256::digest(&payload).as_slice()
+        );
+
+        let encodings = server.observed_accept_encodings();
+        assert!(!encodings.is_empty(), "server must observe HTTP requests");
+        for header_val in encodings.into_iter().flatten() {
+            let lower = header_val.to_ascii_lowercase();
+            assert!(
+                !lower.contains("gzip") && !lower.contains("deflate"),
+                "unexpected Accept-Encoding header: {header_val}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_weak_etag_excluded_from_if_range_and_resumes_cleanly() {
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024)).map(|i| ((i * 7) % 239) as u8).collect();
+        let server = MockHttpServer::start(MockServerConfig {
+            body: payload.clone(),
+            etag: Some("W/\"weak-1\"".into()),
+            support_ranges: true,
+            per_chunk_delay_ms: 15,
+            ..Default::default()
+        })
+        .await;
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("state.db")).unwrap());
+        let pkg = db
+            .create_package(&NewPackage {
+                name: "weak".into(),
+                dest_dir: dir.path().into(),
+                auto_extract: false,
+            })
+            .unwrap();
+        let dl = db
+            .add_download(&NewDownload {
+                package_id: pkg,
+                url: server.url("/weak.bin"),
+                filename: "weak.bin".into(),
+                backend: BackendKind::HttpSegmented,
+                state: DownloadState::Queued,
+                total_bytes: None,
+            })
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        let cancel_soon = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_soon.cancel();
+        });
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let res = HttpSegmentedBackend::new()
+            .run(
+                TransferRequest {
+                    id: dl,
+                    url: server.url("/weak.bin"),
+                    dest_dir: dir.path().into(),
+                    filename: None,
+                    max_connections: 2,
+                    min_split_bytes: 1_048_576,
+                    ephemeral_headers: None,
+                },
+                TransferContext::new(db.clone(), SpeedLimiter::new(None), cancel, tx),
+            )
+            .await;
+        assert!(matches!(res, Err(TransferError::Cancelled)));
+
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let final_path = HttpSegmentedBackend::new()
+            .run(
+                TransferRequest {
+                    id: dl,
+                    url: server.url("/weak.bin"),
+                    dest_dir: dir.path().into(),
+                    filename: None,
+                    max_connections: 2,
+                    min_split_bytes: 1_048_576,
+                    ephemeral_headers: None,
+                },
+                TransferContext::new(
+                    db.clone(),
+                    SpeedLimiter::new(None),
+                    CancellationToken::new(),
+                    tx2,
+                ),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            Sha256::digest(std::fs::read(&final_path).unwrap()).as_slice(),
+            Sha256::digest(&payload).as_slice()
+        );
+        assert!(
+            server.observed_if_ranges().is_empty(),
+            "weak ETag must never be sent in If-Range"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_head_accept_ranges_with_200_on_get_falls_back_to_single_stream() {
+        let payload: Vec<u8> = (0..1_500_000u32).map(|i| ((i * 19) % 251) as u8).collect();
+
+        // Case 1: With strong ETag (re-probe confirms validators/size did not change).
+        let server_with_etag = MockHttpServer::start(MockServerConfig {
+            body: payload.clone(),
+            etag: Some("\"fixed-1\"".into()),
+            support_ranges: true,
+            ignore_range_on_get: true,
+            ..Default::default()
+        })
+        .await;
+
+        let dir1 = tempdir().unwrap();
+        let db1 = Arc::new(Database::open(&dir1.path().join("state.db")).unwrap());
+        let pkg1 = db1
+            .create_package(&NewPackage {
+                name: "fallback1".into(),
+                dest_dir: dir1.path().into(),
+                auto_extract: false,
+            })
+            .unwrap();
+        let dl1 = db1
+            .add_download(&NewDownload {
+                package_id: pkg1,
+                url: server_with_etag.url("/lie1.bin"),
+                filename: "lie1.bin".into(),
+                backend: BackendKind::HttpSegmented,
+                state: DownloadState::Queued,
+                total_bytes: None,
+            })
+            .unwrap();
+
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let path1 = HttpSegmentedBackend::new()
+            .run(
+                TransferRequest {
+                    id: dl1,
+                    url: server_with_etag.url("/lie1.bin"),
+                    dest_dir: dir1.path().into(),
+                    filename: None,
+                    max_connections: 4,
+                    min_split_bytes: 524_288,
+                    ephemeral_headers: None,
+                },
+                TransferContext::new(db1, SpeedLimiter::new(None), CancellationToken::new(), tx1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            Sha256::digest(std::fs::read(&path1).unwrap()).as_slice(),
+            Sha256::digest(&payload).as_slice()
+        );
+
+        // Case 2: Without validators (if_range is None -> immediate fallback without re-probe).
+        let server_no_validators = MockHttpServer::start(MockServerConfig {
+            body: payload.clone(),
+            etag: None,
+            last_modified: None,
+            support_ranges: true,
+            ignore_range_on_get: true,
+            ..Default::default()
+        })
+        .await;
+
+        let dir2 = tempdir().unwrap();
+        let db2 = Arc::new(Database::open(&dir2.path().join("state.db")).unwrap());
+        let pkg2 = db2
+            .create_package(&NewPackage {
+                name: "fallback2".into(),
+                dest_dir: dir2.path().into(),
+                auto_extract: false,
+            })
+            .unwrap();
+        let dl2 = db2
+            .add_download(&NewDownload {
+                package_id: pkg2,
+                url: server_no_validators.url("/lie2.bin"),
+                filename: "lie2.bin".into(),
+                backend: BackendKind::HttpSegmented,
+                state: DownloadState::Queued,
+                total_bytes: None,
+            })
+            .unwrap();
+
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let path2 = HttpSegmentedBackend::new()
+            .run(
+                TransferRequest {
+                    id: dl2,
+                    url: server_no_validators.url("/lie2.bin"),
+                    dest_dir: dir2.path().into(),
+                    filename: None,
+                    max_connections: 4,
+                    min_split_bytes: 524_288,
+                    ephemeral_headers: None,
+                },
+                TransferContext::new(db2, SpeedLimiter::new(None), CancellationToken::new(), tx2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            Sha256::digest(std::fs::read(&path2).unwrap()).as_slice(),
+            Sha256::digest(&payload).as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resume_restarts_from_zero_when_part_file_truncated() {
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024)).map(|i| ((i * 23) % 247) as u8).collect();
+        let server = MockHttpServer::start(MockServerConfig {
+            body: payload.clone(),
+            etag: Some("\"trunc-1\"".into()),
+            support_ranges: true,
+            per_chunk_delay_ms: 15,
+            ..Default::default()
+        })
+        .await;
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("state.db")).unwrap());
+        let pkg = db
+            .create_package(&NewPackage {
+                name: "trunc".into(),
+                dest_dir: dir.path().into(),
+                auto_extract: false,
+            })
+            .unwrap();
+        let dl = db
+            .add_download(&NewDownload {
+                package_id: pkg,
+                url: server.url("/trunc.bin"),
+                filename: "trunc.bin".into(),
+                backend: BackendKind::HttpSegmented,
+                state: DownloadState::Queued,
+                total_bytes: None,
+            })
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        let cancel_soon = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_soon.cancel();
+        });
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let res = HttpSegmentedBackend::new()
+            .run(
+                TransferRequest {
+                    id: dl,
+                    url: server.url("/trunc.bin"),
+                    dest_dir: dir.path().into(),
+                    filename: None,
+                    max_connections: 2,
+                    min_split_bytes: 1_048_576,
+                    ephemeral_headers: None,
+                },
+                TransferContext::new(db.clone(), SpeedLimiter::new(None), cancel, tx),
+            )
+            .await;
+        assert!(matches!(res, Err(TransferError::Cancelled)));
+
+        let part_path = dir.path().join("trunc.bin.part");
+        assert!(part_path.exists());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&part_path)
+            .unwrap()
+            .set_len(128)
+            .unwrap();
+
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let final_path = HttpSegmentedBackend::new()
+            .run(
+                TransferRequest {
+                    id: dl,
+                    url: server.url("/trunc.bin"),
+                    dest_dir: dir.path().into(),
+                    filename: None,
+                    max_connections: 2,
+                    min_split_bytes: 1_048_576,
+                    ephemeral_headers: None,
+                },
+                TransferContext::new(
+                    db.clone(),
+                    SpeedLimiter::new(None),
+                    CancellationToken::new(),
+                    tx2,
+                ),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            Sha256::digest(std::fs::read(&final_path).unwrap()).as_slice(),
+            Sha256::digest(&payload).as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remote_mutation_clearing_validators_overwrites_stale_metadata() {
+        let v1: Vec<u8> = vec![0xAA; 3 * 1024 * 1024];
+        let v2: Vec<u8> = vec![0xCC; 2 * 1024 * 1024];
+        let server = MockHttpServer::start(MockServerConfig {
+            body: v1,
+            etag: Some("\"v1\"".into()),
+            support_ranges: true,
+            per_chunk_delay_ms: 15,
+            ..Default::default()
+        })
+        .await;
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("state.db")).unwrap());
+        let pkg = db
+            .create_package(&NewPackage {
+                name: "mutate".into(),
+                dest_dir: dir.path().into(),
+                auto_extract: false,
+            })
+            .unwrap();
+        let dl = db
+            .add_download(&NewDownload {
+                package_id: pkg,
+                url: server.url("/mut-clear.bin"),
+                filename: "mut-clear.bin".into(),
+                backend: BackendKind::HttpSegmented,
+                state: DownloadState::Queued,
+                total_bytes: None,
+            })
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        let cancel_soon = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_soon.cancel();
+        });
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let res = HttpSegmentedBackend::new()
+            .run(
+                TransferRequest {
+                    id: dl,
+                    url: server.url("/mut-clear.bin"),
+                    dest_dir: dir.path().into(),
+                    filename: None,
+                    max_connections: 2,
+                    min_split_bytes: 1_048_576,
+                    ephemeral_headers: None,
+                },
+                TransferContext::new(db.clone(), SpeedLimiter::new(None), cancel, tx),
+            )
+            .await;
+        assert!(matches!(res, Err(TransferError::Cancelled)));
+        assert_eq!(db.get_download(dl).unwrap().unwrap().etag.as_deref(), Some("\"v1\""));
+
+        // Mutate remote and clear ETag completely.
+        server.set_body(v2.clone());
+        server.set_etag_option(None);
+
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let final_path = HttpSegmentedBackend::new()
+            .run(
+                TransferRequest {
+                    id: dl,
+                    url: server.url("/mut-clear.bin"),
+                    dest_dir: dir.path().into(),
+                    filename: None,
+                    max_connections: 2,
+                    min_split_bytes: 1_048_576,
+                    ephemeral_headers: None,
+                },
+                TransferContext::new(
+                    db.clone(),
+                    SpeedLimiter::new(None),
+                    CancellationToken::new(),
+                    tx2,
+                ),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            Sha256::digest(std::fs::read(&final_path).unwrap()).as_slice(),
+            Sha256::digest(&v2).as_slice()
+        );
+        let rec = db.get_download(dl).unwrap().unwrap();
+        assert_eq!(rec.etag, None);
+        assert_eq!(rec.total_bytes, Some(v2.len() as u64));
     }
 }

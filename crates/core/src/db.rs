@@ -37,10 +37,10 @@ impl Database {
 
         conn.execute_batch(
             "
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = FULL;
             PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
             ",
         )
         .context("failed to apply SQLite connection pragmas")?;
@@ -217,6 +217,40 @@ impl Database {
                 params![total_bytes, etag, last_modified, filename, now, id.0],
             )
             .context("failed to update download metadata")?;
+
+        anyhow::ensure!(affected > 0, "download {} not found", id.0);
+        Ok(())
+    }
+
+    /// Replaces probed remote metadata (`total_bytes`, `etag`, `last_modified`) directly,
+    /// allowing `None` to clear stale values, while preserving `filename` when `None`.
+    pub fn replace_download_probe_metadata(
+        &self,
+        id: DownloadId,
+        total_bytes: Option<u64>,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+        filename: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        let total_bytes = total_bytes
+            .map(u64_to_i64)
+            .transpose()
+            .context("total_bytes exceeds SQLite integer range")?;
+        let now = Utc::now().to_rfc3339();
+
+        let affected = conn
+            .execute(
+                "UPDATE downloads
+                 SET total_bytes = ?1,
+                     etag = ?2,
+                     last_modified = ?3,
+                     filename = COALESCE(?4, filename),
+                     updated_at = ?5
+                 WHERE id = ?6",
+                params![total_bytes, etag, last_modified, filename, now, id.0],
+            )
+            .context("failed to replace download probe metadata")?;
 
         anyhow::ensure!(affected > 0, "download {} not found", id.0);
         Ok(())
@@ -703,5 +737,86 @@ mod tests {
             total_bytes: None,
         });
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn test_replace_download_probe_metadata_clears_stale_validators_on_none() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("state.db")).unwrap();
+        let pkg = db
+            .create_package(&NewPackage {
+                name: "Meta".into(),
+                dest_dir: dir.path().to_path_buf(),
+                auto_extract: false,
+            })
+            .unwrap();
+        let dl = db
+            .add_download(&NewDownload {
+                package_id: pkg,
+                url: "https://example.test/file.bin".into(),
+                filename: "initial.bin".into(),
+                backend: BackendKind::HttpSegmented,
+                state: DownloadState::Queued,
+                total_bytes: None,
+            })
+            .unwrap();
+
+        db.replace_download_probe_metadata(
+            dl,
+            Some(1024),
+            Some("\"v1\""),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some("probed.bin"),
+        )
+        .unwrap();
+        let first = db.get_download(dl).unwrap().unwrap();
+        assert_eq!(first.total_bytes, Some(1024));
+        assert_eq!(first.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(
+            first.last_modified.as_deref(),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT")
+        );
+        assert_eq!(first.filename, "probed.bin");
+
+        // Fresh probe on mutated remote clears stale validators/size when None,
+        // while preserving filename when None is passed.
+        db.replace_download_probe_metadata(dl, None, None, None, None)
+            .unwrap();
+        let mutated = db.get_download(dl).unwrap().unwrap();
+        assert_eq!(mutated.total_bytes, None);
+        assert_eq!(mutated.etag, None);
+        assert_eq!(mutated.last_modified, None);
+        assert_eq!(mutated.filename, "probed.bin");
+    }
+
+    #[test]
+    fn test_open_waits_for_concurrent_write_lock_via_busy_timeout() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("concurrent.db");
+        let _seed = Database::open(&db_path).unwrap();
+
+        let mut raw = Connection::open(&db_path).unwrap();
+        let tx = raw
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)
+            .unwrap();
+        tx.execute(
+            "INSERT INTO packages (name, dest_dir, auto_extract, created_at, updated_at)
+             VALUES ('lock', 'C:\\tmp', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        let opener_path = db_path.clone();
+        let handle = std::thread::spawn(move || Database::open(&opener_path));
+
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        tx.commit().unwrap();
+
+        let opened = handle.join().unwrap();
+        assert!(
+            opened.is_ok(),
+            "Database::open should wait via busy_timeout: {:?}",
+            opened.err()
+        );
     }
 }

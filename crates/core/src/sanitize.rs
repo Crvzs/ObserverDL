@@ -181,7 +181,7 @@ pub fn to_windows_long_path(path: &Path) -> PathBuf {
 
 /// Returns `path` if it does not exist, or appends ` (1)`, ` (2)`, etc. before the extension until unique.
 pub fn unique_path(path: &Path) -> PathBuf {
-    if !path.exists() {
+    if !to_windows_long_path(path).exists() {
         return path.to_path_buf();
     }
 
@@ -201,7 +201,7 @@ pub fn unique_path(path: &Path) -> PathBuf {
             Some(p) if !p.as_os_str().is_empty() => p.join(candidate_name),
             _ => PathBuf::from(candidate_name),
         };
-        if !candidate.exists() {
+        if !to_windows_long_path(&candidate).exists() {
             return candidate;
         }
     }
@@ -227,6 +227,21 @@ mod tests {
         std::fs::write(&second, b"2").unwrap();
         let third = dir.path().join("file (2).zip");
         assert_eq!(unique_path(&first), third);
+    }
+
+    #[test]
+    fn test_unique_path_handles_windows_long_paths() {
+        let dir = tempdir().unwrap();
+        let long_parent = dir.path().join("a".repeat(130)).join("b".repeat(130));
+        std::fs::create_dir_all(to_windows_long_path(&long_parent)).unwrap();
+
+        let first = long_parent.join("payload.bin");
+        assert!(first.to_string_lossy().len() >= 260);
+        assert_eq!(unique_path(&first), first);
+
+        std::fs::write(to_windows_long_path(&first), b"existing").unwrap();
+        let second = long_parent.join("payload (1).bin");
+        assert_eq!(unique_path(&first), second);
     }
 
     #[test]

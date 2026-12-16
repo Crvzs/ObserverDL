@@ -4,14 +4,14 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG, IF_RANGE,
-    LAST_MODIFIED, RANGE,
+    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE,
+    ETAG, IF_RANGE, LAST_MODIFIED, RANGE,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -34,6 +34,9 @@ pub struct MockServerConfig {
     pub content_disposition: Option<String>,
     /// Whether `Range` requests are honored with `206 Partial Content`.
     pub support_ranges: bool,
+    /// When `true` alongside `support_ranges: true`, `HEAD` still advertises `Accept-Ranges: bytes`
+    /// while `GET` ignores `Range` and responds with `200 OK`.
+    pub ignore_range_on_get: bool,
     /// When `true`, omits `Content-Length` to simulate chunked/unknown-length responses.
     pub omit_content_length: bool,
     /// Delay in milliseconds inserted before each 64 KiB stream chunk.
@@ -54,6 +57,7 @@ impl Default for MockServerConfig {
             last_modified: None,
             content_disposition: None,
             support_ranges: true,
+            ignore_range_on_get: false,
             omit_content_length: false,
             per_chunk_delay_ms: 0,
             max_concurrent_before_429: None,
@@ -70,6 +74,7 @@ struct ServerConfig {
     last_modified: Option<String>,
     content_disposition: Option<String>,
     support_ranges: bool,
+    ignore_range_on_get: bool,
     omit_content_length: bool,
     per_chunk_delay_ms: u64,
     max_concurrent_before_429: Option<usize>,
@@ -85,6 +90,7 @@ impl From<MockServerConfig> for ServerConfig {
             last_modified: cfg.last_modified,
             content_disposition: cfg.content_disposition,
             support_ranges: cfg.support_ranges,
+            ignore_range_on_get: cfg.ignore_range_on_get,
             omit_content_length: cfg.omit_content_length,
             per_chunk_delay_ms: cfg.per_chunk_delay_ms,
             max_concurrent_before_429: cfg.max_concurrent_before_429,
@@ -99,6 +105,8 @@ struct ServerState {
     active_requests: AtomicUsize,
     peak_concurrent: AtomicUsize,
     dropped_once: AtomicBool,
+    observed_accept_encodings: Mutex<Vec<Option<String>>>,
+    observed_if_ranges: Mutex<Vec<String>>,
 }
 
 /// Ephemeral local `127.0.0.1` HTTP server for testing download engine behavior.
@@ -127,6 +135,8 @@ impl MockHttpServer {
             active_requests: AtomicUsize::new(0),
             peak_concurrent: AtomicUsize::new(0),
             dropped_once: AtomicBool::new(false),
+            observed_accept_encodings: Mutex::new(Vec::new()),
+            observed_if_ranges: Mutex::new(Vec::new()),
         });
 
         let shutdown = CancellationToken::new();
@@ -163,6 +173,12 @@ impl MockHttpServer {
         cfg.etag = Some(etag.to_string());
     }
 
+    /// Updates or clears the server's `ETag` at runtime for subsequent requests.
+    pub fn set_etag_option(&self, etag: Option<&str>) {
+        let mut cfg = self.state.config.write().expect("mock server config lock");
+        cfg.etag = etag.map(ToString::to_string);
+    }
+
     /// Replaces the server's payload body at runtime for subsequent requests.
     pub fn set_body(&self, bytes: Vec<u8>) {
         let mut cfg = self.state.config.write().expect("mock server config lock");
@@ -172,6 +188,24 @@ impl MockHttpServer {
     /// Returns the peak number of concurrent in-flight `GET` requests observed so far.
     pub fn peak_concurrent_requests(&self) -> usize {
         self.state.peak_concurrent.load(Ordering::SeqCst)
+    }
+
+    /// Returns all `Accept-Encoding` header values observed across requests.
+    pub fn observed_accept_encodings(&self) -> Vec<Option<String>> {
+        self.state
+            .observed_accept_encodings
+            .lock()
+            .expect("mock server accept-encoding lock")
+            .clone()
+    }
+
+    /// Returns all `If-Range` header values observed across requests.
+    pub fn observed_if_ranges(&self) -> Vec<String> {
+        self.state
+            .observed_if_ranges
+            .lock()
+            .expect("mock server if-range lock")
+            .clone()
     }
 }
 
@@ -192,6 +226,25 @@ async fn handle_request(
 ) -> Response {
     if method != Method::GET && method != Method::HEAD {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+
+    {
+        let accept_encoding = headers
+            .get(ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        state
+            .observed_accept_encodings
+            .lock()
+            .expect("mock server accept-encoding lock")
+            .push(accept_encoding);
+    }
+    if let Some(if_range) = headers.get(IF_RANGE).and_then(|v| v.to_str().ok()) {
+        state
+            .observed_if_ranges
+            .lock()
+            .expect("mock server if-range lock")
+            .push(if_range.to_string());
     }
 
     let cfg = state
@@ -236,13 +289,19 @@ async fn handle_request(
         None => true,
         Some(val) => {
             let trimmed = val.trim();
-            cfg.etag.as_deref() == Some(trimmed)
-                || cfg.last_modified.as_deref() == Some(trimmed)
+            // RFC 9110 §13.1.5: weak entity-tags are invalid in If-Range.
+            let is_weak = trimmed
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("w/"));
+            !is_weak
+                && (cfg.etag.as_deref() == Some(trimmed)
+                    || cfg.last_modified.as_deref() == Some(trimmed))
         }
     };
 
     let (status, range_slice, content_range) =
-        if cfg.support_ranges && if_range_ok {
+        if cfg.support_ranges && if_range_ok && (!cfg.ignore_range_on_get || method == Method::HEAD)
+        {
             if let Some(range_header) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
                 match parse_byte_range(range_header, total_len) {
                     RangeDecision::Satisfiable { start, end } => {
