@@ -67,6 +67,7 @@ fn inno_setup_script_is_per_user_hkcu_and_installs_all_binaries() {
         r"observerdl-cli.exe",
         r"bundle-signer.exe",
         r"extension\*",
+        r"{userappdata}\observerdl\ObserverDL\config\native-host",
         r"Software\Google\Chrome\NativeMessagingHosts\xyz.crvzs.observerdl",
         r"Software\Microsoft\Edge\NativeMessagingHosts\xyz.crvzs.observerdl",
         r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\xyz.crvzs.observerdl",

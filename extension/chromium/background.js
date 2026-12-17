@@ -7,6 +7,7 @@
 const NATIVE_HOST = "xyz.crvzs.observerdl";
 const CONTEXT_MENU_ID = "observerdl-send-to-grabber";
 const DEFAULT_BYPASS_TTL_SECS = 60;
+const POST_TRACK_TTL_MS = 15_000;
 const MAX_URLS_PER_SELECTION = 256;
 const URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
 
@@ -20,6 +21,10 @@ const api = hasBrowserNamespace ? browser : chrome;
 // Short-lived one-time bypass entries: url -> expiry epoch milliseconds.
 // Memory only: never persisted to storage.
 const bypassUntil = new Map();
+
+// Short-lived POST URL tracker: url -> expiry epoch milliseconds so POST-initiated
+// downloads are left untouched in the browser (ADR-004).
+const recentPostUntil = new Map();
 
 function callApi(target, method, ...args) {
   const fn = target[method].bind(target);
@@ -93,12 +98,34 @@ async function isCatchEnabled() {
   }
 }
 
+function recordRecentPost(url) {
+  if (!isHttpUrl(url)) return;
+  const now = Date.now();
+  recentPostUntil.set(url, now + POST_TRACK_TTL_MS);
+  if (recentPostUntil.size > 128) {
+    for (const [key, until] of recentPostUntil) {
+      if (until <= now) recentPostUntil.delete(key);
+    }
+  }
+}
+
+function isRecentPost(url) {
+  const expiry = recentPostUntil.get(url);
+  if (expiry === undefined) return false;
+  recentPostUntil.delete(url);
+  return Date.now() <= expiry;
+}
+
 async function handleCreated(item) {
   if (!item || typeof item.url !== "string") return;
   const url = item.url;
-  // Leave non-HTTP(S), blob:, data:, file:, and extension-initiated downloads untouched.
+  // Leave non-HTTP(S), blob:, data:, file:, POST-initiated, and extension-initiated downloads untouched.
   if (!isHttpUrl(url)) return;
   if (item.byExtensionId) return;
+  if (typeof item.method === "string" && item.method.toUpperCase() !== "GET") return;
+  if (isRecentPost(url) || (typeof item.finalUrl === "string" && isRecentPost(item.finalUrl))) {
+    return;
+  }
 
   // Consume a one-time bypass token issued after a 401/403/login-page catch.
   if (takeBypass(url)) return;
@@ -157,14 +184,29 @@ async function handleCreated(item) {
         ? Number(response.ttl_secs)
         : DEFAULT_BYPASS_TTL_SECS;
     bypassUntil.set(targetUrl, Date.now() + ttlSecs * 1000);
-    // Re-trigger once through the browser's own authenticated downloader.
-    try {
-      await callApi(api.downloads, "download", {
-        url: targetUrl,
-        conflictAction: "uniquify",
-      });
-    } catch (_err) {
-      bypassUntil.delete(targetUrl);
+    // Avoid creating a duplicate download if the original browser item is still active
+    // or already completed for the same URL.
+    let originalStillHandling = false;
+    if (targetUrl === url) {
+      try {
+        const items = await callApi(api.downloads, "search", { id: item.id });
+        const current = Array.isArray(items) ? items[0] : null;
+        if (current && (current.state === "in_progress" || current.state === "complete")) {
+          originalStillHandling = true;
+        }
+      } catch (_err) {
+        // Fall through and re-trigger once.
+      }
+    }
+    if (!originalStillHandling) {
+      try {
+        await callApi(api.downloads, "download", {
+          url: targetUrl,
+          conflictAction: "uniquify",
+        });
+      } catch (_err) {
+        bypassUntil.delete(targetUrl);
+      }
     }
     return;
   }
@@ -241,6 +283,17 @@ if (api.runtime.onStartup) {
   api.runtime.onStartup.addListener(() => {
     ensureContextMenu();
   });
+}
+
+if (api.webRequest && api.webRequest.onBeforeRequest) {
+  api.webRequest.onBeforeRequest.addListener(
+    (details) => {
+      if (details && details.method && details.method.toUpperCase() === "POST") {
+        recordRecentPost(details.url);
+      }
+    },
+    { urls: ["http://*/*", "https://*/*"] }
+  );
 }
 
 api.downloads.onCreated.addListener((item) => {

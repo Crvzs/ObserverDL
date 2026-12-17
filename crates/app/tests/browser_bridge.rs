@@ -298,6 +298,70 @@ async fn catch_download_401_returns_bypass_required_and_wipes_cookie() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_download_html_login_page_returns_bypass_required() {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+
+    let app = Router::new().route(
+        "/download/archive.zip",
+        get(|| async {
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                "<html><body><h1>Sign in</h1></body></html>",
+            )
+                .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("app-data");
+    let out_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let paths = AppPaths::from_data_dir(data_dir.clone());
+    let pipe_name = unique_pipe_name();
+    let mut handle = start(paths, &pipe_name);
+    configure_downloads(&mut handle, &out_dir).await;
+
+    let url = format!("http://{addr}/download/archive.zip");
+    let host_exe = Path::new(r"C:\ObserverDL\observerdl-native-host.exe");
+    let request = BridgeRequest::CatchDownload {
+        url: url.clone(),
+        filename: Some("archive.zip".into()),
+        referer: None,
+        user_agent: None,
+        cookie: Some("session=login-page-cookie".into()),
+    };
+    let response = deliver_request(&pipe_name, request, host_exe, false).await;
+    match response {
+        BridgeResponse::BypassRequired {
+            url: returned_url,
+            token,
+            reason,
+            ttl_secs,
+        } => {
+            assert_eq!(returned_url, url);
+            assert_eq!(token.len(), 32);
+            assert!(reason.to_ascii_lowercase().contains("login"), "reason: {reason}");
+            assert_eq!(ttl_secs, 60);
+        }
+        other => panic!("expected BypassRequired for HTML login page, got {other:?}"),
+    }
+
+    let hits = directory_contains_secret(&data_dir, "login-page-cookie");
+    assert!(hits.is_empty(), "cookie leaked into persisted files: {hits:?}");
+
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grab_links_stages_in_grabber_and_emits_focus_signal() {
     let dir = tempdir().unwrap();
     let out_dir = dir.path().join("downloads");

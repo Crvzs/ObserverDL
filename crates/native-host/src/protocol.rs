@@ -80,6 +80,7 @@ pub fn wipe_string(secret: &mut str) {
             std::ptr::write_volatile(byte, 0);
         }
     }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 /// Volatile best-effort wipe of a byte buffer (e.g. serialized cookie frames).
@@ -518,32 +519,60 @@ pub fn chromium_extension_id_from_key(key_base64: &str) -> Result<String, String
     Ok(id)
 }
 
-/// Generates a fresh short-lived one-time bypass token.
+/// Generates a fresh cryptographically random short-lived one-time bypass token.
 pub fn generate_bypass_token() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0u8; 16];
+    let filled = os_random_bytes(&mut bytes);
+    if !filled {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let pid = u64::from(std::process::id());
+        let stack_probe = 0u8;
+        let address = (&stack_probe as *const u8) as usize as u64;
 
-    let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let pid = u64::from(std::process::id());
-    let stack_probe = 0u8;
-    let address = (&stack_probe as *const u8) as usize as u64;
-
-    let mut hasher = Sha256::new();
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(pid.to_le_bytes());
-    hasher.update(counter.to_le_bytes());
-    hasher.update(address.to_le_bytes());
-    let digest = hasher.finalize();
+        let mut hasher = Sha256::new();
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(pid.to_le_bytes());
+        hasher.update(counter.to_le_bytes());
+        hasher.update(address.to_le_bytes());
+        let digest = hasher.finalize();
+        bytes.copy_from_slice(&digest[..16]);
+    }
 
     let mut token = String::with_capacity(32);
-    for byte in &digest[..16] {
+    for byte in &bytes {
         use std::fmt::Write as _;
         let _ = write!(&mut token, "{byte:02x}");
     }
     token
+}
+
+fn os_random_bytes(dest: &mut [u8]) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        // SAFETY: `dest` is a valid mutable byte slice of length `dest.len()`.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                dest.as_mut_ptr(),
+                dest.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        status == 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dest;
+        false
+    }
 }
 
 #[cfg(test)]

@@ -92,7 +92,7 @@ fn main() -> anyhow::Result<()> {
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([1024.0, 680.0])
             .with_visible(!start_minimized)
-            .with_active(focus_grabber),
+            .with_active(!start_minimized),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: wgpu_options(),
         ..Default::default()

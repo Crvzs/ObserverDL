@@ -121,7 +121,7 @@ end;
 
 function ManifestDir(): string;
 begin
-  Result := ExpandConstant('{userappdata}\observerdl\ObserverDL\native-host');
+  Result := ExpandConstant('{userappdata}\observerdl\ObserverDL\config\native-host');
 end;
 
 procedure WriteHostManifests();

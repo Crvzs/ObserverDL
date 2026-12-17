@@ -11,11 +11,13 @@
     }
   },
   "permissions": [
+    "activeTab",
     "downloads",
     "cookies",
     "contextMenus",
     "nativeMessaging",
-    "storage"
+    "storage",
+    "webRequest"
   ],
   "host_permissions": ["http://*/*", "https://*/*"],
   "background": {

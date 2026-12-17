@@ -92,7 +92,15 @@ fn chromium_manifest_key_derives_exact_host_allowed_origin() {
     let permissions = manifest["permissions"]
         .as_array()
         .expect("permissions array");
-    for required in ["downloads", "cookies", "contextMenus", "nativeMessaging", "storage"] {
+    for required in [
+        "activeTab",
+        "downloads",
+        "cookies",
+        "contextMenus",
+        "nativeMessaging",
+        "storage",
+        "webRequest",
+    ] {
         assert!(
             permissions.iter().any(|value| value == required),
             "chromium manifest missing permission {required}"
@@ -127,7 +135,15 @@ fn firefox_gecko_id_matches_host_allowed_extensions_and_assets_exist() {
     let permissions = manifest["permissions"]
         .as_array()
         .expect("permissions array");
-    for required in ["downloads", "cookies", "contextMenus", "nativeMessaging", "storage"] {
+    for required in [
+        "activeTab",
+        "downloads",
+        "cookies",
+        "contextMenus",
+        "nativeMessaging",
+        "storage",
+        "webRequest",
+    ] {
         assert!(
             permissions.iter().any(|value| value == required),
             "firefox manifest missing permission {required}"

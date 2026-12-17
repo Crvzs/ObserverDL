@@ -1000,6 +1000,11 @@ impl Coordinator {
                         let reason = format!("Browser session required (HTTP {status})");
                         if let Some(pending) = pending {
                             self.issue_catch_bypass(pending, &reason);
+                            if let Some(meta) = self.download_meta.get_mut(&download_id) {
+                                meta.status_note = Some(
+                                    "Handed back to browser (session/login required)".to_string(),
+                                );
+                            }
                             self.log(
                                 LogLevel::Warn,
                                 format!(
@@ -1027,6 +1032,11 @@ impl Coordinator {
                         let reason = "Browser login page detected".to_string();
                         if let Some(pending) = pending {
                             self.issue_catch_bypass(pending, &reason);
+                            if let Some(meta) = self.download_meta.get_mut(&download_id) {
+                                meta.status_note = Some(
+                                    "Handed back to browser (login page detected)".to_string(),
+                                );
+                            }
                             self.log(
                                 LogLevel::Warn,
                                 format!(
