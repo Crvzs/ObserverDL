@@ -12,9 +12,23 @@ Back to [[00-Home]]. Live table: [[Roadmap.base]].
 
 1. **[[M1-Foundation-HTTP-Engine]]** *(Completed)* — Git repository, Cargo workspace, Obsidian second-brain `vault/`, `crates/core` domain + SQLite WAL store + DPAPI + portable path boundaries, `crates/engine` dynamic segmented HTTP downloader with work-stealing, NTFS sparse `.part` writes, and mock HTTP test harness, plus headless `observerdl-cli` smoke runner.
 2. **[[M2-Mega-Proxy-Pool]]** *(Completed)* — Native [[Mega-Protocol]] public file/folder decryption, streaming AES-128-CTR offset math & chunked CBC-MAC verification, HTTP `509` clean pause + Win32 local IP/route change auto-resume, DPAPI-protected BYO HTTP/SOCKS5 proxy pool, multi-part archive extractor (`.zip`, `.7z`, `.rar`) with zip-slip safety and `PasswordNeeded` handling, and CLI Mega/proxy/extract wiring.
-3. **[[M3-Lua-Resolvers-Media]]** — Locked-down `mlua` sandbox ([[Lua-Resolvers]]), Ed25519-signed GitHub Releases bundle loader, v1 hoster scripts ([[MediaFire]], [[Gofile]], [[Pixeldrain]], [[Google-Drive]], [[1Fichier]]), and on-demand checksum-verified `yt-dlp` + LGPL `ffmpeg`.
+3. **[[M3-Lua-Resolvers-Media]]** *(Completed)* — Locked-down `mlua` sandbox ([[Lua-Resolvers]]), Ed25519-signed GitHub Releases bundle loader, v1 hoster scripts ([[MediaFire]], [[Gofile]], [[Pixeldrain]], [[Google-Drive]], [[1Fichier]]), and on-demand checksum-verified `yt-dlp` + LGPL `ffmpeg`.
 4. **[[M4-Browser-Bridge-Extractor|M4: Observer OS UI]]** — [[Observer-OS-UI]] (`eframe`/`egui` + `wgpu` DX12/WARP), Observer OS theme & fonts, Grabber/Downloads/Completed/Resolvers/Settings views, collapsible detail drawer, system tray + Windows toasts, and `--screenshot` verification pipeline.
 5. **[[M5-Observer-OS-UI-Release|M5: Browser Bridge & Release]]** — Unpacked MV3 browser extension + `crates/native-host` named-pipe bridge ([[Browser-Bridge]]) with ephemeral session cookies, plus Inno Setup installer, portable zip, `SHA256SUMS.txt`, notices, and Winget manifest.
+
+## M3 Completion Criteria & Verified Commands
+
+- **Criteria met:**
+  - `observerdl-resolvers::sandbox`: locked-down `mlua` VM (`table`/`string`/`utf8`/`math` only), forbidden globals/libs nil'd, 16 MiB memory cap, 1,000,000-instruction hook budget, HTTPS-only manual-redirect HTTP helpers with 5-redirect/4 MiB/32-request caps, validated output sanitization, and `json_decode`/`html_select`/`regex_captures`.
+  - `observerdl-resolvers::{manifest,bundle,embedded,registry}`: Ed25519 detached manifest signatures, strict manifest + archive validation, LGPL-only `ffmpeg_lgpl`, staged atomic bundle install with rollback, `ResolverRegistry` embedded baseline + verified newer user bundle fallback, and `bundle-signer` helper.
+  - First-party resolvers: [[MediaFire]], [[Gofile]], [[Pixeldrain]], [[Google-Drive]], and [[1Fichier]] scripts verified against local fixtures with typed failures.
+  - `observerdl-resolvers::tools` & `ytdlp`: PATH-first `MediaToolManager` (`tools_dir` fallback, streaming SHA-256-verified installs, LGPL guard, zip `ffmpeg.exe` extraction) and `YtDlpBackend` format probing, progress checkpoints, and cancellation.
+  - `observerdl-cli`: `resolvers list | update [--source-url]`, `resolve <url>`, `tools status | install [--source-url]`, hoster/video auto-routing on `download` (`--ytdlp`, `--format`), resolver header mapping to ephemeral transfer headers, and `resolvers_dir`/`tools_dir` path resolution.
+- **Verified commands:**
+  - `cargo test --workspace --all-features`
+  - `cargo test --workspace`
+  - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
 
 ## M2 Completion Criteria & Verified Commands
 
