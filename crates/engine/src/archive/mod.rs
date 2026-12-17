@@ -170,8 +170,14 @@ async fn process_completed_package_inner(
         update_downloads_state(db, &matched_ids, DownloadState::Extracting, None)?;
 
         let set_owned = set.clone();
+        let set_dest_dir = set
+            .entry_volume
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&pkg.dest_dir)
+            .to_path_buf();
         let opts = ExtractOptions {
-            dest_dir: pkg.dest_dir.clone(),
+            dest_dir: set_dest_dir,
             password: password.map(str::to_string),
             delete_archives_after_extract: delete_archives,
         };

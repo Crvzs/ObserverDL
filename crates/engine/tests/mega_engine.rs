@@ -1,5 +1,6 @@
 use observerdl_core::db::Database;
 use observerdl_core::model::{BackendKind, DownloadState, NewDownload, NewPackage};
+use observerdl_engine::archive::{process_completed_package, PackageExtractOutcome};
 use observerdl_engine::backend::{
     TransferBackend, TransferContext, TransferError, TransferEvent, TransferRequest,
 };
@@ -766,4 +767,637 @@ async fn test_mega_200_ok_on_nonzero_range_rejects_and_rotates_broken_proxy() {
         "range-stripping proxy serving non-zero offset must be benched"
     );
     assert!(proxy_ok.request_count() >= 1);
+}
+
+#[tokio::test]
+async fn test_mega_nested_folder_pause_resume_preserves_relative_path_and_reuses_part() {
+    let plaintext: Vec<u8> = (0..(3 * 1024 * 1024))
+        .map(|i| ((i * 53) % 251) as u8)
+        .collect();
+    let server = MockMegaServer::start(MockMegaConfig {
+        filename: "nested.bin".into(),
+        plaintext: plaintext.clone(),
+        per_chunk_delay_ms: 15,
+        subfolder_name: Some("Disc_01".into()),
+        ..Default::default()
+    })
+    .await;
+
+    let backend = MegaBackend::with_api_base(
+        server.api_url(),
+        ProxyPool::empty(),
+        NetworkChangeWatcher::start().unwrap(),
+    );
+    let folder = backend
+        .resolve_folder_links(&server.folder_url())
+        .await
+        .unwrap();
+    assert_eq!(folder.files.len(), 1);
+    let child = &folder.files[0];
+    assert_eq!(
+        child.relative_path,
+        std::path::PathBuf::from("Disc_01").join("nested.bin")
+    );
+
+    let dir = tempdir().unwrap();
+    let sub_dir = dir.path().join("Disc_01");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+
+    let db = Arc::new(Database::open(&dir.path().join("state.db")).unwrap());
+    let pkg = db
+        .create_package(&NewPackage {
+            name: folder.root_name.clone(),
+            dest_dir: dir.path().into(),
+            auto_extract: false,
+        })
+        .unwrap();
+    let dl = db
+        .add_download(&NewDownload {
+            package_id: pkg,
+            url: child.internal_url.clone(),
+            filename: child.relative_path.to_string_lossy().into_owned(),
+            backend: BackendKind::Mega,
+            state: DownloadState::Queued,
+            total_bytes: Some(child.size),
+        })
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let cancel_on_progress = cancel.clone();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            if let TransferEvent::Progress {
+                downloaded_bytes, ..
+            } = ev
+            {
+                if downloaded_bytes >= 256 * 1024 {
+                    cancel_on_progress.cancel();
+                    break;
+                }
+            }
+        }
+    });
+
+    let paused = backend
+        .run(
+            TransferRequest {
+                id: dl,
+                url: child.internal_url.clone(),
+                dest_dir: sub_dir.clone(),
+                filename: Some("nested.bin".into()),
+                max_connections: 2,
+                min_split_bytes: 512 * 1024,
+                ephemeral_headers: None,
+            },
+            TransferContext::new(db.clone(), SpeedLimiter::new(None), cancel, tx),
+        )
+        .await;
+    assert!(matches!(paused, Err(TransferError::Cancelled)));
+
+    let paused_row = db.get_download(dl).unwrap().unwrap();
+    assert_eq!(paused_row.state, DownloadState::Paused);
+    assert_eq!(paused_row.filename, "Disc_01/nested.bin");
+    assert!(sub_dir.join("nested.bin.part").exists());
+    let saved_segs = db.load_segments(dl).unwrap();
+    assert!(!saved_segs.is_empty());
+    let checkpointed_bytes: u64 = saved_segs.iter().map(|s| s.downloaded_bytes).sum();
+    assert!(checkpointed_bytes > 0);
+    let served_before_resume = server.cdn_bytes_served();
+
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let out = backend
+        .run(
+            TransferRequest {
+                id: dl,
+                url: child.internal_url.clone(),
+                dest_dir: sub_dir.clone(),
+                filename: Some("nested.bin".into()),
+                max_connections: 2,
+                min_split_bytes: 512 * 1024,
+                ephemeral_headers: None,
+            },
+            TransferContext::new(
+                db.clone(),
+                SpeedLimiter::new(None),
+                CancellationToken::new(),
+                tx2,
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out, sub_dir.join("nested.bin"));
+    assert_eq!(
+        Sha256::digest(std::fs::read(&out).unwrap()),
+        Sha256::digest(&plaintext)
+    );
+    let completed_row = db.get_download(dl).unwrap().unwrap();
+    assert_eq!(completed_row.state, DownloadState::Completed);
+    assert_eq!(completed_row.filename, "Disc_01/nested.bin");
+    let served_during_resume = server.cdn_bytes_served() - served_before_resume;
+    assert!(
+        served_during_resume < plaintext.len(),
+        "resume must reuse .part segments instead of redownloading full file (resume bytes={served_during_resume}, total={})",
+        plaintext.len()
+    );
+}
+
+#[tokio::test]
+async fn test_mega_nested_folder_archive_extracts_inside_subfolder() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        zw.start_file("track01.txt", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"disc 01 bonus track").unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_bytes = zip_buf.into_inner();
+
+    let server = MockMegaServer::start(MockMegaConfig {
+        filename: "bonus.zip".into(),
+        plaintext: zip_bytes,
+        subfolder_name: Some("Disc_01".into()),
+        ..Default::default()
+    })
+    .await;
+
+    let backend = MegaBackend::with_api_base(
+        server.api_url(),
+        ProxyPool::empty(),
+        NetworkChangeWatcher::start().unwrap(),
+    );
+    let folder = backend
+        .resolve_folder_links(&server.folder_url())
+        .await
+        .unwrap();
+    assert_eq!(folder.files.len(), 1);
+    let child = &folder.files[0];
+
+    let dir = tempdir().unwrap();
+    let pkg_root = dir.path().join("pkg_root");
+    let sub_dir = pkg_root.join("Disc_01");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+
+    let db = Arc::new(Database::open(&dir.path().join("state.db")).unwrap());
+    let pkg = db
+        .create_package(&NewPackage {
+            name: folder.root_name.clone(),
+            dest_dir: pkg_root.clone(),
+            auto_extract: true,
+        })
+        .unwrap();
+    let dl = db
+        .add_download(&NewDownload {
+            package_id: pkg,
+            url: child.internal_url.clone(),
+            filename: child.relative_path.to_string_lossy().into_owned(),
+            backend: BackendKind::Mega,
+            state: DownloadState::Queued,
+            total_bytes: Some(child.size),
+        })
+        .unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let out = backend
+        .run(
+            TransferRequest {
+                id: dl,
+                url: child.internal_url.clone(),
+                dest_dir: sub_dir.clone(),
+                filename: Some("bonus.zip".into()),
+                max_connections: 2,
+                min_split_bytes: 512 * 1024,
+                ephemeral_headers: None,
+            },
+            TransferContext::new(
+                db.clone(),
+                SpeedLimiter::new(None),
+                CancellationToken::new(),
+                tx,
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out, sub_dir.join("bonus.zip"));
+    assert_eq!(
+        db.get_download(dl).unwrap().unwrap().filename,
+        "Disc_01/bonus.zip"
+    );
+
+    let extract_outcome = process_completed_package(&db, pkg, false, None)
+        .await
+        .unwrap();
+    match extract_outcome {
+        PackageExtractOutcome::Extracted(results) => {
+            assert_eq!(results.len(), 1);
+            assert!(
+                results[0].output_dir.starts_with(&sub_dir),
+                "expected extraction inside {}, got {}",
+                sub_dir.display(),
+                results[0].output_dir.display()
+            );
+            assert_eq!(
+                std::fs::read(results[0].output_dir.join("track01.txt")).unwrap(),
+                b"disc 01 bonus track"
+            );
+            assert!(
+                !pkg_root.join("bonus").exists(),
+                "nested archive must not extract into package root"
+            );
+        }
+        other => panic!("expected Extracted, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_http_nested_relative_path_preserves_parent_across_resume_and_collision() {
+    let payload: Vec<u8> = (0..(2 * 1024 * 1024))
+        .map(|i| ((i * 31) % 251) as u8)
+        .collect();
+    let server = MockHttpServer::start(MockServerConfig {
+        body: payload.clone(),
+        etag: Some("\"nested-http-v1\"".into()),
+        support_ranges: true,
+        per_chunk_delay_ms: 15,
+        ..Default::default()
+    })
+    .await;
+
+    let dir = tempdir().unwrap();
+    let pkg_root = dir.path().join("pkg");
+    let sub_dir = pkg_root.join("Disc_01");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    // Pre-create collision target so finalize_rename yields `track (1).bin`.
+    std::fs::write(sub_dir.join("track.bin"), b"existing").unwrap();
+
+    let db = Arc::new(Database::open(&dir.path().join("state.db")).unwrap());
+    let pkg = db
+        .create_package(&NewPackage {
+            name: "http-nested".into(),
+            dest_dir: pkg_root,
+            auto_extract: false,
+        })
+        .unwrap();
+    let dl = db
+        .add_download(&NewDownload {
+            package_id: pkg,
+            url: server.url("/track.bin"),
+            filename: r"Disc_01\track.bin".into(),
+            backend: BackendKind::HttpSegmented,
+            state: DownloadState::Queued,
+            total_bytes: None,
+        })
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let cancel_on_progress = cancel.clone();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            if let TransferEvent::Progress {
+                downloaded_bytes, ..
+            } = ev
+            {
+                if downloaded_bytes >= 256 * 1024 {
+                    cancel_on_progress.cancel();
+                    break;
+                }
+            }
+        }
+    });
+
+    let backend = HttpSegmentedBackend::new();
+    let paused = backend
+        .run(
+            TransferRequest {
+                id: dl,
+                url: server.url("/track.bin"),
+                dest_dir: sub_dir.clone(),
+                filename: Some("track.bin".into()),
+                max_connections: 2,
+                min_split_bytes: 512 * 1024,
+                ephemeral_headers: None,
+            },
+            TransferContext::new(db.clone(), SpeedLimiter::new(None), cancel, tx),
+        )
+        .await;
+    assert!(matches!(paused, Err(TransferError::Cancelled)));
+    assert_eq!(
+        db.get_download(dl).unwrap().unwrap().filename,
+        "Disc_01/track.bin"
+    );
+    assert!(sub_dir.join("track.bin.part").exists());
+
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let out = backend
+        .run(
+            TransferRequest {
+                id: dl,
+                url: server.url("/track.bin"),
+                dest_dir: sub_dir.clone(),
+                filename: Some("track.bin".into()),
+                max_connections: 2,
+                min_split_bytes: 512 * 1024,
+                ephemeral_headers: None,
+            },
+            TransferContext::new(
+                db.clone(),
+                SpeedLimiter::new(None),
+                CancellationToken::new(),
+                tx2,
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out, sub_dir.join("track (1).bin"));
+    assert_eq!(
+        Sha256::digest(std::fs::read(&out).unwrap()),
+        Sha256::digest(&payload)
+    );
+    assert_eq!(
+        db.get_download(dl).unwrap().unwrap().filename,
+        "Disc_01/track (1).bin"
+    );
+}
+
+#[tokio::test]
+async fn test_mega_post_wakeup_retries_transient_api_503_and_fails_fast_on_enoent() {
+    // 1. Transient HTTP 503 right after wakeup is retried within the settle window and succeeds.
+    let plaintext: Vec<u8> = (0..(1536 * 1024))
+        .map(|i| ((i * 23) % 251) as u8)
+        .collect();
+    let server = MockMegaServer::start(MockMegaConfig {
+        filename: "settle.bin".into(),
+        plaintext: plaintext.clone(),
+        quota_509_after_bytes: Some(512 * 1024),
+        ..Default::default()
+    })
+    .await;
+
+    let watcher = NetworkChangeWatcher::start().unwrap();
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open(&dir.path().join("state.db")).unwrap());
+    let pkg = db
+        .create_package(&NewPackage {
+            name: "settle".into(),
+            dest_dir: dir.path().into(),
+            auto_extract: false,
+        })
+        .unwrap();
+    let dl = db
+        .add_download(&NewDownload {
+            package_id: pkg,
+            url: server.file_url(),
+            filename: "settle.bin".into(),
+            backend: BackendKind::Mega,
+            state: DownloadState::Queued,
+            total_bytes: None,
+        })
+        .unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let watcher_trigger = watcher.clone();
+    let server_reset = server.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, TransferEvent::PausedQuota) {
+                server_reset.clear_quota_509();
+                server_reset.fail_next_api_calls_with_503(2);
+                watcher_trigger.notify_for_test();
+                break;
+            }
+        }
+    });
+
+    let backend = MegaBackend::with_api_base(server.api_url(), ProxyPool::empty(), watcher)
+        .with_post_wakeup_backoff_base(Duration::from_millis(10));
+    let out = backend
+        .run(
+            TransferRequest {
+                id: dl,
+                url: server.file_url(),
+                dest_dir: dir.path().into(),
+                filename: None,
+                max_connections: 2,
+                min_split_bytes: 512 * 1024,
+                ephemeral_headers: None,
+            },
+            TransferContext::new(
+                db.clone(),
+                SpeedLimiter::new(None),
+                CancellationToken::new(),
+                tx,
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        Sha256::digest(std::fs::read(&out).unwrap()),
+        Sha256::digest(&plaintext)
+    );
+    assert_eq!(
+        server.api_request_count(),
+        4,
+        "expected 1 initial + 2 failed 503s + 1 succeeded post-wakeup API call"
+    );
+
+    // 2. Deterministic Mega API -9 (ENOENT) after wakeup fails immediately without settle retries.
+    let enoent_server = MockMegaServer::start(MockMegaConfig {
+        filename: "gone.bin".into(),
+        plaintext,
+        quota_509_after_bytes: Some(0),
+        ..Default::default()
+    })
+    .await;
+
+    let watcher2 = NetworkChangeWatcher::start().unwrap();
+    let dir2 = tempdir().unwrap();
+    let db2 = Arc::new(Database::open(&dir2.path().join("state.db")).unwrap());
+    let pkg2 = db2
+        .create_package(&NewPackage {
+            name: "enoent".into(),
+            dest_dir: dir2.path().into(),
+            auto_extract: false,
+        })
+        .unwrap();
+    let dl2 = db2
+        .add_download(&NewDownload {
+            package_id: pkg2,
+            url: enoent_server.file_url(),
+            filename: "gone.bin".into(),
+            backend: BackendKind::Mega,
+            state: DownloadState::Queued,
+            total_bytes: None,
+        })
+        .unwrap();
+
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    let watcher2_trigger = watcher2.clone();
+    let enoent_reset = enoent_server.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = rx2.recv().await {
+            if matches!(ev, TransferEvent::PausedQuota) {
+                enoent_reset.set_api_error_code(Some(-9));
+                watcher2_trigger.notify_for_test();
+                break;
+            }
+        }
+    });
+
+    let backend2 =
+        MegaBackend::with_api_base(enoent_server.api_url(), ProxyPool::empty(), watcher2)
+            .with_post_wakeup_backoff_base(Duration::from_millis(10));
+    let err = backend2
+        .run(
+            TransferRequest {
+                id: dl2,
+                url: enoent_server.file_url(),
+                dest_dir: dir2.path().into(),
+                filename: None,
+                max_connections: 1,
+                min_split_bytes: 512 * 1024,
+                ephemeral_headers: None,
+            },
+            TransferContext::new(
+                db2.clone(),
+                SpeedLimiter::new(None),
+                CancellationToken::new(),
+                tx2,
+            ),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, TransferError::Network(ref msg) if msg.contains("-9")));
+    assert_eq!(
+        enoent_server.api_request_count(),
+        2,
+        "deterministic -9 error must fail immediately without post-wakeup retries"
+    );
+}
+
+#[tokio::test]
+async fn test_proxy_rotations_reset_on_forward_progress_mega_and_http() {
+    // 12 * 64 KiB = 768 KiB on a single segment -> 11 mid-stream proxy drops (> max_rotations = 8).
+    // Without resetting `proxy_rotations_on_segment = 0` on forward progress, both backends fail.
+    let payload: Vec<u8> = (0..(12 * 64 * 1024))
+        .map(|i| ((i * 43) % 251) as u8)
+        .collect();
+
+    let proxy1 = MockHttpProxy::start_truncating_after(64 * 1024).await;
+    let proxy2 = MockHttpProxy::start_truncating_after(64 * 1024).await;
+    let pool = ProxyPool::from_raw_urls(&[proxy1.url(), proxy2.url()], Duration::ZERO).unwrap();
+
+    // 1. MegaBackend single-segment download across >8 proxy drops with forward progress.
+    let mega_server = MockMegaServer::start(MockMegaConfig {
+        filename: "flaky-proxy-mega.bin".into(),
+        plaintext: payload.clone(),
+        ..Default::default()
+    })
+    .await;
+    let dir1 = tempdir().unwrap();
+    let db1 = Arc::new(Database::open(&dir1.path().join("state.db")).unwrap());
+    let pkg1 = db1
+        .create_package(&NewPackage {
+            name: "flaky-mega".into(),
+            dest_dir: dir1.path().into(),
+            auto_extract: false,
+        })
+        .unwrap();
+    let dl1 = db1
+        .add_download(&NewDownload {
+            package_id: pkg1,
+            url: mega_server.file_url(),
+            filename: "flaky-proxy-mega.bin".into(),
+            backend: BackendKind::Mega,
+            state: DownloadState::Queued,
+            total_bytes: None,
+        })
+        .unwrap();
+
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    let mega_backend = MegaBackend::with_api_base(
+        mega_server.api_url(),
+        pool.clone(),
+        NetworkChangeWatcher::start().unwrap(),
+    )
+    .with_wait_on_quota(false);
+    let out1 = mega_backend
+        .run(
+            TransferRequest {
+                id: dl1,
+                url: mega_server.file_url(),
+                dest_dir: dir1.path().into(),
+                filename: None,
+                max_connections: 1,
+                min_split_bytes: 2 * 1024 * 1024,
+                ephemeral_headers: None,
+            },
+            TransferContext::new(db1, SpeedLimiter::new(None), CancellationToken::new(), tx1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        Sha256::digest(std::fs::read(&out1).unwrap()),
+        Sha256::digest(&payload)
+    );
+
+    // 2. HttpSegmentedBackend single-segment download across >8 proxy drops with forward progress.
+    let http_server = MockHttpServer::start(MockServerConfig {
+        body: payload.clone(),
+        etag: Some("\"flaky-proxy-http-v1\"".into()),
+        support_ranges: true,
+        ..Default::default()
+    })
+    .await;
+    let dir2 = tempdir().unwrap();
+    let db2 = Arc::new(Database::open(&dir2.path().join("state.db")).unwrap());
+    let pkg2 = db2
+        .create_package(&NewPackage {
+            name: "flaky-http".into(),
+            dest_dir: dir2.path().into(),
+            auto_extract: false,
+        })
+        .unwrap();
+    let dl2 = db2
+        .add_download(&NewDownload {
+            package_id: pkg2,
+            url: http_server.url("/flaky.bin"),
+            filename: "flaky.bin".into(),
+            backend: BackendKind::HttpSegmented,
+            state: DownloadState::Queued,
+            total_bytes: None,
+        })
+        .unwrap();
+
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let http_backend = HttpSegmentedBackend::with_proxy_pool(Some(pool));
+    let out2 = http_backend
+        .run(
+            TransferRequest {
+                id: dl2,
+                url: http_server.url("/flaky.bin"),
+                dest_dir: dir2.path().into(),
+                filename: None,
+                max_connections: 1,
+                min_split_bytes: 2 * 1024 * 1024,
+                ephemeral_headers: None,
+            },
+            TransferContext::new(db2, SpeedLimiter::new(None), CancellationToken::new(), tx2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        Sha256::digest(std::fs::read(&out2).unwrap()),
+        Sha256::digest(&payload)
+    );
+    assert!(proxy1.request_count() + proxy2.request_count() >= 20);
 }

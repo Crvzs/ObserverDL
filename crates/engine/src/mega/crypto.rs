@@ -14,6 +14,7 @@ use anyhow::{anyhow, bail, Context};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ctr::Ctr64BE;
+use observerdl_core::sanitize::to_windows_long_path;
 use serde_json::{json, Value};
 
 const CHUNK_PREFIX_SIZES: [u64; 7] = [
@@ -240,7 +241,8 @@ impl MegaMacVerifier {
         nonce: &[u8; 8],
         expected_mac: &[u8; 8],
     ) -> anyhow::Result<bool> {
-        let mut file = File::open(path)
+        let long_path = to_windows_long_path(path);
+        let mut file = File::open(&long_path)
             .with_context(|| format!("failed to open file for MAC check: {}", path.display()))?;
         let total_bytes = file.metadata()?.len();
         if total_bytes == 0 {
@@ -263,5 +265,39 @@ impl MegaMacVerifier {
         }
 
         Ok(fold_meta_mac(&meta_mac) == *expected_mac)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_mega_mac_verifier_handles_windows_long_path() {
+        let dir = tempdir().unwrap();
+        let long_parent = dir.path().join("a".repeat(130)).join("b".repeat(130));
+        std::fs::create_dir_all(to_windows_long_path(&long_parent)).unwrap();
+
+        let file_path = long_parent.join("long_mega_payload.bin");
+        assert!(
+            file_path.to_string_lossy().len() >= 260,
+            "expected >=260-char path, got {} chars",
+            file_path.to_string_lossy().len()
+        );
+
+        let aes_key = [0x42u8; 16];
+        let nonce = [0x17u8; 8];
+        let plaintext: Vec<u8> = (0..(200 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+        let expected_mac = compute_file_mac(&aes_key, &nonce, &plaintext);
+
+        std::fs::write(to_windows_long_path(&file_path), &plaintext).unwrap();
+        assert!(
+            MegaMacVerifier::verify_file(&file_path, &aes_key, &nonce, &expected_mac).unwrap()
+        );
+
+        let mut wrong_mac = expected_mac;
+        wrong_mac[0] ^= 0xFF;
+        assert!(!MegaMacVerifier::verify_file(&file_path, &aes_key, &nonce, &wrong_mac).unwrap());
     }
 }

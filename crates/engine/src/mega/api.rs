@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -77,8 +78,13 @@ impl MegaApiClient {
 
     /// Creates a [`MegaApiClient`] targeting a custom API base URL (e.g., local test server).
     pub fn with_base_url(base_url: String) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http: reqwest::Client::new(),
+            http,
             base_url,
             seq: AtomicU64::new(1),
         }
@@ -91,7 +97,7 @@ impl MegaApiClient {
         key_bytes: &[u8; 32],
     ) -> Result<MegaResolvedFile, TransferError> {
         let unfolded = unfold_file_key(key_bytes);
-        let payload = json!([{ "a": "g", "g": 1, "p": handle }]);
+        let payload = json!([{ "a": "g", "g": 1, "ssl": 2, "p": handle }]);
         let resp = self.post_rpc(None, &payload).await?;
         parse_file_response(&resp, unfolded)
     }
@@ -104,7 +110,7 @@ impl MegaApiClient {
         key_bytes: &[u8; 32],
     ) -> Result<MegaResolvedFile, TransferError> {
         let unfolded = unfold_file_key(key_bytes);
-        let payload = json!([{ "a": "g", "g": 1, "n": node_handle }]);
+        let payload = json!([{ "a": "g", "g": 1, "ssl": 2, "n": node_handle }]);
         let resp = self.post_rpc(Some(folder_handle), &payload).await?;
         parse_file_response(&resp, unfolded)
     }

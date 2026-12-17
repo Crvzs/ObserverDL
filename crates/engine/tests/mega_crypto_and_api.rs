@@ -241,16 +241,23 @@ async fn test_mega_api_resolves_file_and_nested_folder_tree_neutralizing_travers
     }]));
 
     let folder_payload_clone = folder_payload.clone();
+    let observed_g_ssl = Arc::new(std::sync::Mutex::new(Vec::<Option<i64>>::new()));
+    let observed_g_ssl_clone = Arc::clone(&observed_g_ssl);
     let app = Router::new().route(
         "/cs",
         post(
             move |Query(query): Query<ApiQuery>, Json(body): Json<Vec<Value>>| {
                 let folder_payload = folder_payload_clone.clone();
+                let observed_g_ssl = Arc::clone(&observed_g_ssl_clone);
                 async move {
                     let cmd = body.first().cloned().unwrap_or(Value::Null);
                     let action = cmd.get("a").and_then(|v| v.as_str()).unwrap_or("");
                     match action {
                         "g" => {
+                            observed_g_ssl
+                                .lock()
+                                .unwrap()
+                                .push(cmd.get("ssl").and_then(|v| v.as_i64()));
                             if let Some(p) = cmd.get("p").and_then(|v| v.as_str()) {
                                 if p == "MISSING1" {
                                     return Json(json!([-9]));
@@ -352,6 +359,10 @@ async fn test_mega_api_resolves_file_and_nested_folder_tree_neutralizing_travers
     // 5. -9 ENOENT mapping
     let err = client.resolve_file("MISSING1", &file_raw_key).await.unwrap_err();
     assert!(matches!(err, TransferError::Network(ref msg) if msg.contains("-9") || msg.to_lowercase().contains("not found")));
+
+    // 6. Verify every `a=g` RPC (file + folder child) requested HTTPS CDN URLs via `"ssl": 2`
+    let ssl_values = observed_g_ssl.lock().unwrap().clone();
+    assert_eq!(ssl_values, vec![Some(2), Some(2), Some(2)]);
 }
 
 #[test]

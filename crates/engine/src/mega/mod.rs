@@ -9,7 +9,7 @@ pub mod mock_mega;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -22,7 +22,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
-    TransferBackend, TransferContext, TransferError, TransferEvent, TransferRequest,
+    persisted_filename_matches, persisted_filename_with_leaf, TransferBackend, TransferContext,
+    TransferError, TransferEvent, TransferRequest,
 };
 use crate::http::probe::{apply_ephemeral_headers, sanitize_leaf_candidate};
 use crate::http::scheduler::SegmentScheduler;
@@ -37,6 +38,9 @@ use crate::mega::link::MegaLink;
 use crate::netwatch::NetworkChangeWatcher;
 use crate::proxy::{ProxyLease, ProxyPool};
 
+const MAX_POST_WAKEUP_RESOLVE_RETRIES: usize = 4;
+const DEFAULT_POST_WAKEUP_BACKOFF_BASE: Duration = Duration::from_millis(250);
+
 /// Native Mega.nz transfer backend supporting AES-128-CTR range decryption,
 /// chunked CBC-MAC verification, HTTP `509` BYO proxy rotation, and local IP-change auto-resume.
 pub struct MegaBackend {
@@ -46,6 +50,7 @@ pub struct MegaBackend {
     proxy_pool: Arc<ProxyPool>,
     net_watcher: Arc<NetworkChangeWatcher>,
     wait_on_quota: bool,
+    post_wakeup_backoff_base: Duration,
 }
 
 impl MegaBackend {
@@ -69,6 +74,7 @@ impl MegaBackend {
             proxy_pool,
             net_watcher,
             wait_on_quota: true,
+            post_wakeup_backoff_base: DEFAULT_POST_WAKEUP_BACKOFF_BASE,
         }
     }
 
@@ -77,6 +83,12 @@ impl MegaBackend {
     /// `PausedQuota` and returns `Err(TransferError::QuotaExceeded)` (`false`).
     pub fn with_wait_on_quota(mut self, wait_on_quota: bool) -> Self {
         self.wait_on_quota = wait_on_quota;
+        self
+    }
+
+    /// Overrides the base exponential backoff delay used for transient post-wakeup API retries.
+    pub fn with_post_wakeup_backoff_base(mut self, base: Duration) -> Self {
+        self.post_wakeup_backoff_base = base;
         self
     }
 
@@ -183,7 +195,15 @@ impl MegaBackend {
         &self,
         req: &TransferRequest,
         ctx: &TransferContext,
+        after_wakeup: bool,
     ) -> Result<MegaResolvedFile, TransferError> {
+        let mut settle_retries_remaining = if after_wakeup {
+            MAX_POST_WAKEUP_RESOLVE_RETRIES
+        } else {
+            0
+        };
+        let mut settle_attempt = 0usize;
+
         loop {
             let res = tokio::select! {
                 biased;
@@ -195,6 +215,20 @@ impl MegaBackend {
                 Ok(file) => return Ok(file),
                 Err(TransferError::QuotaExceeded) => {
                     self.pause_for_quota_and_wait(req, ctx).await?;
+                    settle_retries_remaining = MAX_POST_WAKEUP_RESOLVE_RETRIES;
+                    settle_attempt = 0;
+                }
+                Err(err) if settle_retries_remaining > 0 && is_transient_resolve_error(&err) => {
+                    settle_retries_remaining -= 1;
+                    let delay = self
+                        .post_wakeup_backoff_base
+                        .saturating_mul(1u32 << (settle_attempt.min(3) as u32));
+                    settle_attempt += 1;
+                    tokio::select! {
+                        biased;
+                        _ = ctx.cancel.cancelled() => return Err(TransferError::Cancelled),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                 }
                 Err(err) => return Err(err),
             }
@@ -252,7 +286,7 @@ impl MegaBackend {
             return Err(TransferError::Cancelled);
         }
 
-        let mut resolved = self.resolve_with_quota_wait(req, ctx).await?;
+        let mut resolved = self.resolve_with_quota_wait(req, ctx, false).await?;
 
         let _ = ctx.events.send(TransferEvent::Probed {
             filename: resolved.filename.clone(),
@@ -275,6 +309,8 @@ impl MegaBackend {
             .db
             .get_download(req.id)
             .map_err(|err| TransferError::Io(format!("failed to load download record: {err}")))?;
+        let existing_filename = existing_dl.as_ref().map(|rec| rec.filename.as_str());
+        let persisted_filename = persisted_filename_with_leaf(existing_filename, &filename);
         let saved_segments = ctx
             .db
             .load_segments(req.id)
@@ -286,7 +322,8 @@ impl MegaBackend {
         let can_resume = !saved_segments.is_empty()
             && part_len_matches
             && existing_dl.as_ref().is_some_and(|rec| {
-                rec.filename == filename && rec.total_bytes == Some(resolved.size)
+                persisted_filename_matches(&rec.filename, &persisted_filename)
+                    && rec.total_bytes == Some(resolved.size)
             });
 
         if !can_resume && !saved_segments.is_empty() {
@@ -318,7 +355,7 @@ impl MegaBackend {
                 Some(resolved.size),
                 None,
                 None,
-                Some(&filename),
+                Some(&persisted_filename),
             )
             .map_err(|err| {
                 TransferError::Io(format!("failed to update download metadata: {err}"))
@@ -336,7 +373,14 @@ impl MegaBackend {
             })?;
             drop(writer);
             return self
-                .verify_and_finalize(req, ctx, &part_path, &final_path, &resolved)
+                .verify_and_finalize(
+                    req,
+                    ctx,
+                    &part_path,
+                    &final_path,
+                    &resolved,
+                    existing_filename,
+                )
                 .await;
         }
 
@@ -362,7 +406,7 @@ impl MegaBackend {
                 PassOutcome::Done => break,
                 PassOutcome::QuotaExhausted => {
                     self.pause_for_quota_and_wait(req, ctx).await?;
-                    let fresh = self.resolve_with_quota_wait(req, ctx).await?;
+                    let fresh = self.resolve_with_quota_wait(req, ctx, true).await?;
                     if fresh.size != resolved.size {
                         return Err(TransferError::RemoteChanged);
                     }
@@ -384,8 +428,15 @@ impl MegaBackend {
         // Drop the open writer handle before verifying MAC and renaming on Windows.
         drop(writer);
 
-        self.verify_and_finalize(req, ctx, &part_path, &final_path, &resolved)
-            .await
+        self.verify_and_finalize(
+            req,
+            ctx,
+            &part_path,
+            &final_path,
+            &resolved,
+            existing_filename,
+        )
+        .await
     }
 
     async fn run_download_pass(
@@ -508,6 +559,7 @@ impl MegaBackend {
         part_path: &std::path::Path,
         final_path: &std::path::Path,
         resolved: &MegaResolvedFile,
+        existing_filename: Option<&str>,
     ) -> Result<PathBuf, TransferError> {
         let verify_path = part_path.to_path_buf();
         let aes_key = resolved.key.aes_key;
@@ -532,7 +584,7 @@ impl MegaBackend {
         let final_name = finalized
             .file_name()
             .and_then(|n| n.to_str())
-            .map(ToString::to_string);
+            .map(|leaf| persisted_filename_with_leaf(existing_filename, leaf));
 
         ctx.db
             .update_download_metadata(req.id, Some(resolved.size), None, None, final_name.as_deref())
@@ -553,6 +605,24 @@ impl MegaBackend {
 
         Ok(finalized)
     }
+}
+
+fn is_transient_resolve_error(err: &TransferError) -> bool {
+    let TransferError::Network(msg) = err else {
+        return false;
+    };
+    if msg.starts_with("Mega API request failed:")
+        || msg.starts_with("failed reading Mega API body:")
+        || msg.starts_with("Mega API error -3")
+    {
+        return true;
+    }
+    if let Some(code_str) = msg.strip_prefix("Mega API returned HTTP ") {
+        if let Ok(code) = code_str.trim().parse::<u16>() {
+            return code == 408 || (500..600).contains(&code);
+        }
+    }
+    false
 }
 
 struct MegaWorkerParams {
@@ -876,6 +946,7 @@ async fn run_mega_worker(params: MegaWorkerParams) -> Result<(), MegaWorkerFailu
                         .scheduler
                         .record_progress(work.index, plain.len() as u64);
                     io_failures_on_segment = 0;
+                    proxy_rotations_on_segment = 0;
 
                     if current_offset > work.end_byte.load(Ordering::SeqCst) {
                         params.scheduler.mark_done(work.index);

@@ -20,7 +20,10 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::backend::{TransferBackend, TransferContext, TransferError, TransferEvent, TransferRequest};
+use crate::backend::{
+    persisted_filename_matches, persisted_filename_with_leaf, TransferBackend, TransferContext,
+    TransferError, TransferEvent, TransferRequest,
+};
 use crate::proxy::{ProxyLease, ProxyPool};
 
 use self::probe::{
@@ -214,6 +217,8 @@ impl HttpSegmentedBackend {
                 .as_deref()
                 .and_then(sanitize_leaf_candidate)
                 .unwrap_or_else(|| probe.filename.clone());
+            let existing_filename = existing_dl.as_ref().map(|rec| rec.filename.as_str());
+            let persisted_filename = persisted_filename_with_leaf(existing_filename, &filename);
 
             let final_path = req.dest_dir.join(&filename);
             let part_path = req.dest_dir.join(format!("{filename}.part"));
@@ -229,7 +234,7 @@ impl HttpSegmentedBackend {
                 && probe.supports_ranges
                 && part_len_matches
                 && existing_dl.as_ref().is_some_and(|rec| {
-                    rec.filename == filename
+                    persisted_filename_matches(&rec.filename, &persisted_filename)
                         && rec.total_bytes == probe.total_bytes
                         && (rec.etag.is_some() || rec.last_modified.is_some())
                         && rec.etag == probe.etag
@@ -265,7 +270,7 @@ impl HttpSegmentedBackend {
                     probe.total_bytes,
                     probe.etag.as_deref(),
                     probe.last_modified.as_deref(),
-                    Some(&filename),
+                    Some(&persisted_filename),
                 )
                 .map_err(|err| {
                     TransferError::Io(format!("failed to update download metadata: {err}"))
@@ -283,7 +288,7 @@ impl HttpSegmentedBackend {
                 })?;
                 drop(writer);
                 return self
-                    .finish_transfer(req, ctx, &part_path, &final_path, 0)
+                    .finish_transfer(req, ctx, &part_path, &final_path, 0, existing_filename)
                     .await;
             }
 
@@ -311,7 +316,14 @@ impl HttpSegmentedBackend {
                             })?;
                             drop(writer);
                             return self
-                                .finish_transfer(req, ctx, &part_path, &final_path, total_bytes)
+                                .finish_transfer(
+                                    req,
+                                    ctx,
+                                    &part_path,
+                                    &final_path,
+                                    total_bytes,
+                                    existing_filename,
+                                )
                                 .await;
                         }
                         SegmentedOutcome::RangeIgnored => {
@@ -358,7 +370,14 @@ impl HttpSegmentedBackend {
             })?;
             drop(writer);
             return self
-                .finish_transfer(req, ctx, &part_path, &final_path, total_written)
+                .finish_transfer(
+                    req,
+                    ctx,
+                    &part_path,
+                    &final_path,
+                    total_written,
+                    existing_filename,
+                )
                 .await;
         }
 
@@ -372,6 +391,7 @@ impl HttpSegmentedBackend {
         part_path: &std::path::Path,
         final_path: &std::path::Path,
         total_bytes: u64,
+        existing_filename: Option<&str>,
     ) -> Result<PathBuf, TransferError> {
         let finalized = PartFileWriter::finalize_rename(part_path, final_path)
             .map_err(|err| TransferError::Io(format!("failed to finalize .part rename: {err}")))?;
@@ -379,7 +399,7 @@ impl HttpSegmentedBackend {
         let final_name = finalized
             .file_name()
             .and_then(|n| n.to_str())
-            .map(ToString::to_string);
+            .map(|leaf| persisted_filename_with_leaf(existing_filename, leaf));
 
         ctx.db
             .update_download_metadata(req.id, Some(total_bytes), None, None, final_name.as_deref())
@@ -1101,6 +1121,7 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
                         .scheduler
                         .record_progress(work.index, slice.len() as u64);
                     io_failures_on_segment = 0;
+                    proxy_rotations_on_segment = 0;
 
                     if current_offset > work.end_byte.load(Ordering::SeqCst) {
                         params.scheduler.mark_done(work.index);

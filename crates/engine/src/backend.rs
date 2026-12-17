@@ -142,3 +142,78 @@ pub trait TransferBackend: Send + Sync {
         ctx: TransferContext,
     ) -> Result<PathBuf, TransferError>;
 }
+
+fn normalized_relative_parts(raw: &str) -> Vec<&str> {
+    raw.split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != ".." && !seg.contains(':'))
+        .collect()
+}
+
+/// Extracts the normalized `/`-separated relative parent directory prefix from a persisted
+/// `downloads.filename` value (e.g. `"Disc_01\\track.zip"` -> `Some("Disc_01")`).
+pub(crate) fn relative_parent_prefix(persisted_filename: &str) -> Option<String> {
+    let parts = normalized_relative_parts(persisted_filename);
+    if parts.len() > 1 {
+        Some(parts[..parts.len() - 1].join("/"))
+    } else {
+        None
+    }
+}
+
+/// Combines any relative parent directory prefix from `existing_filename` with the updated `leaf`
+/// filename so nested package-relative paths in SQLite `downloads.filename` are never stripped.
+pub(crate) fn persisted_filename_with_leaf(existing_filename: Option<&str>, leaf: &str) -> String {
+    match existing_filename.and_then(relative_parent_prefix) {
+        Some(prefix) => format!("{prefix}/{leaf}"),
+        None => leaf.to_string(),
+    }
+}
+
+/// Compares a persisted SQLite `downloads.filename` against an expected relative path, normalizing
+/// `/` and `\` directory separators so Windows and POSIX paths match cleanly during resume checks.
+pub(crate) fn persisted_filename_matches(recorded: &str, expected: &str) -> bool {
+    let rec_parts = normalized_relative_parts(recorded);
+    let exp_parts = normalized_relative_parts(expected);
+    !rec_parts.is_empty() && rec_parts == exp_parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_persisted_filename_helpers_preserve_nested_parents() {
+        assert_eq!(
+            persisted_filename_with_leaf(Some(r"Disc_01\track.zip"), "track.zip"),
+            "Disc_01/track.zip"
+        );
+        assert_eq!(
+            persisted_filename_with_leaf(Some("Disc_01/track.zip"), "track (1).zip"),
+            "Disc_01/track (1).zip"
+        );
+        assert_eq!(
+            persisted_filename_with_leaf(Some(r"Season_1\Disc_01/track.zip"), "probed.zip"),
+            "Season_1/Disc_01/probed.zip"
+        );
+        assert_eq!(
+            persisted_filename_with_leaf(Some("pending"), "track.zip"),
+            "track.zip"
+        );
+        assert_eq!(persisted_filename_with_leaf(None, "track.zip"), "track.zip");
+
+        assert!(persisted_filename_matches(
+            r"Disc_01\track.zip",
+            "Disc_01/track.zip"
+        ));
+        assert!(persisted_filename_matches(
+            "Disc_01/track.zip",
+            "Disc_01/track.zip"
+        ));
+        assert!(!persisted_filename_matches(
+            "Disc_01/other.zip",
+            "Disc_01/track.zip"
+        ));
+        assert!(!persisted_filename_matches("track.zip", "Disc_01/track.zip"));
+        assert!(!persisted_filename_matches("", "track.zip"));
+    }
+}

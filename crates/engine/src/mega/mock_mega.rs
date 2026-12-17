@@ -47,6 +47,8 @@ pub struct MockMegaConfig {
     pub corrupt_ciphertext_at: Option<usize>,
     /// When `true`, CDN ignores `Range` headers and always returns `200 OK` with full ciphertext.
     pub ignore_range_on_cdn: bool,
+    /// Optional nested subfolder name placed between the mock folder root and the mock file node.
+    pub subfolder_name: Option<String>,
 }
 
 impl Default for MockMegaConfig {
@@ -58,6 +60,7 @@ impl Default for MockMegaConfig {
             per_chunk_delay_ms: 0,
             corrupt_ciphertext_at: None,
             ignore_range_on_cdn: false,
+            subfolder_name: None,
         }
     }
 }
@@ -76,6 +79,9 @@ struct MegaServerState {
     per_chunk_delay_ms: u64,
     ignore_range_on_cdn: bool,
     observed_accept_encodings: Mutex<Vec<Option<String>>>,
+    api_requests: AtomicUsize,
+    transient_api_503_remaining: Mutex<usize>,
+    api_error_override: RwLock<Option<i64>>,
 }
 
 /// Ephemeral local `127.0.0.1` mock Mega JSON-RPC + encrypted CDN server.
@@ -127,26 +133,38 @@ impl MockMegaServer {
         let folder_master_key: [u8; 16] = [0x5A; 16];
         let root_folder_key: [u8; 16] = [0x33; 16];
         let root_at = encrypt_attributes(&root_folder_key, "MockRelease");
-        let folder_payload = json!([{
-            "f": [
-                {
-                    "h": "ROOT01",
-                    "p": "",
-                    "t": 1,
-                    "a": root_at,
-                    "k": format!("{DEFAULT_FOLDER_HANDLE}:{}", encrypt_node_key(&folder_master_key, &root_folder_key)),
-                    "s": 0
-                },
-                {
-                    "h": DEFAULT_HANDLE,
-                    "p": "ROOT01",
-                    "t": 0,
-                    "a": enc_attr,
-                    "k": format!("{DEFAULT_FOLDER_HANDLE}:{}", encrypt_node_key(&folder_master_key, &raw_key)),
-                    "s": plaintext_len
-                }
-            ]
-        }]);
+        let mut folder_nodes = vec![json!({
+            "h": "ROOT01",
+            "p": "",
+            "t": 1,
+            "a": root_at,
+            "k": format!("{DEFAULT_FOLDER_HANDLE}:{}", encrypt_node_key(&folder_master_key, &root_folder_key)),
+            "s": 0
+        })];
+        let file_parent = if let Some(subfolder) = cfg.subfolder_name.as_deref() {
+            let sub_folder_key: [u8; 16] = [0x44; 16];
+            let sub_at = encrypt_attributes(&sub_folder_key, subfolder);
+            folder_nodes.push(json!({
+                "h": "SUB001",
+                "p": "ROOT01",
+                "t": 1,
+                "a": sub_at,
+                "k": format!("{DEFAULT_FOLDER_HANDLE}:{}", encrypt_node_key(&folder_master_key, &sub_folder_key)),
+                "s": 0
+            }));
+            "SUB001"
+        } else {
+            "ROOT01"
+        };
+        folder_nodes.push(json!({
+            "h": DEFAULT_HANDLE,
+            "p": file_parent,
+            "t": 0,
+            "a": enc_attr,
+            "k": format!("{DEFAULT_FOLDER_HANDLE}:{}", encrypt_node_key(&folder_master_key, &raw_key)),
+            "s": plaintext_len
+        }));
+        let folder_payload = json!([{ "f": folder_nodes }]);
 
         let state = Arc::new(MegaServerState {
             addr: RwLock::new(addr),
@@ -162,6 +180,9 @@ impl MockMegaServer {
             per_chunk_delay_ms: cfg.per_chunk_delay_ms,
             ignore_range_on_cdn: cfg.ignore_range_on_cdn,
             observed_accept_encodings: Mutex::new(Vec::new()),
+            api_requests: AtomicUsize::new(0),
+            transient_api_503_remaining: Mutex::new(0),
+            api_error_override: RwLock::new(None),
         });
 
         let shutdown = CancellationToken::new();
@@ -224,6 +245,34 @@ impl MockMegaServer {
             .expect("mock mega accept-encoding lock")
             .clone()
     }
+
+    /// Configures the next `count` `/cs` API requests to fail transiently with HTTP `503`.
+    pub fn fail_next_api_calls_with_503(&self, count: usize) {
+        *self
+            .state
+            .transient_api_503_remaining
+            .lock()
+            .expect("mock mega 503 lock") = count;
+    }
+
+    /// Configures `/cs` API requests to return a fixed Mega API error code (e.g. `Some(-9)`).
+    pub fn set_api_error_code(&self, code: Option<i64>) {
+        *self
+            .state
+            .api_error_override
+            .write()
+            .expect("mock mega api error lock") = code;
+    }
+
+    /// Returns the total number of `/cs` API requests received by this mock server.
+    pub fn api_request_count(&self) -> usize {
+        self.state.api_requests.load(Ordering::SeqCst)
+    }
+
+    /// Returns the total number of ciphertext bytes served by the mock CDN so far.
+    pub fn cdn_bytes_served(&self) -> usize {
+        self.state.bytes_served.load(Ordering::SeqCst)
+    }
 }
 
 async fn handle_cs(
@@ -231,6 +280,30 @@ async fn handle_cs(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     Json(body): Json<Vec<Value>>,
 ) -> Response {
+    state.api_requests.fetch_add(1, Ordering::SeqCst);
+    let fail_503 = {
+        let mut remaining = state
+            .transient_api_503_remaining
+            .lock()
+            .expect("mock mega 503 lock");
+        if *remaining > 0 {
+            *remaining -= 1;
+            true
+        } else {
+            false
+        }
+    };
+    if fail_503 {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if let Some(code) = *state
+        .api_error_override
+        .read()
+        .expect("mock mega api error lock")
+    {
+        return Json(json!([code])).into_response();
+    }
+
     let cmd = body.first().cloned().unwrap_or(Value::Null);
     let action = cmd.get("a").and_then(|v| v.as_str()).unwrap_or("");
     match action {
@@ -413,6 +486,7 @@ fn build_quota_aware_stream(
 struct ProxyState {
     always_509: bool,
     strip_range: bool,
+    truncate_after_bytes: Option<usize>,
     request_count: Arc<AtomicUsize>,
     forward_client: reqwest::Client,
 }
@@ -433,20 +507,30 @@ impl Drop for MockHttpProxy {
 impl MockHttpProxy {
     /// Starts a mock HTTP proxy that responds to every request with `509 Bandwidth Limit Exceeded`.
     pub async fn start_always_509() -> Self {
-        Self::start_inner(true, false).await
+        Self::start_inner(true, false, None).await
     }
 
     /// Starts a mock HTTP proxy that forwards absolute-URI HTTP requests (including `Range`) cleanly.
     pub async fn start_forwarding() -> Self {
-        Self::start_inner(false, false).await
+        Self::start_inner(false, false, None).await
     }
 
     /// Starts a mock HTTP proxy that strips the `Range` header before forwarding (forcing `200 OK`).
     pub async fn start_stripping_range() -> Self {
-        Self::start_inner(false, true).await
+        Self::start_inner(false, true, None).await
     }
 
-    async fn start_inner(always_509: bool, strip_range: bool) -> Self {
+    /// Starts a mock HTTP proxy that forwards up to `max_bytes` of each GET response body before
+    /// resetting the stream, simulating flaky proxies that make partial forward progress before dropping.
+    pub async fn start_truncating_after(max_bytes: usize) -> Self {
+        Self::start_inner(false, false, Some(max_bytes)).await
+    }
+
+    async fn start_inner(
+        always_509: bool,
+        strip_range: bool,
+        truncate_after_bytes: Option<usize>,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock HTTP proxy");
@@ -463,6 +547,7 @@ impl MockHttpProxy {
         let state = ProxyState {
             always_509,
             strip_range,
+            truncate_after_bytes,
             request_count: Arc::clone(&request_count),
             forward_client,
         };
@@ -541,6 +626,7 @@ async fn handle_proxy(State(state): State<ProxyState>, req: Request) -> Response
         fwd_headers.append(name.clone(), val.clone());
     }
 
+    let is_head = parts.method == Method::HEAD;
     let upstream = match state
         .forward_client
         .request(parts.method, &target_url)
@@ -570,8 +656,39 @@ async fn handle_proxy(State(state): State<ProxyState>, req: Request) -> Response
         resp_headers.append(name.clone(), val.clone());
     }
 
-    let stream = upstream.bytes_stream();
-    let mut resp = Response::new(Body::from_stream(stream));
+    let body = if let (false, Some(limit)) = (is_head, state.truncate_after_bytes) {
+        use futures_util::StreamExt;
+        resp_headers.insert(CONNECTION, HeaderValue::from_static("close"));
+        let upstream_stream = upstream.bytes_stream();
+        let truncated = stream::unfold(
+            (upstream_stream, 0usize),
+            move |(mut st, sent)| async move {
+                if sent >= limit {
+                    // Yield so hyper flushes the delivered bytes to the client before closing short of Content-Length.
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    return None;
+                }
+                match st.next().await {
+                    None => None,
+                    Some(Err(err)) => Some((Err(io::Error::other(err.to_string())), (st, limit))),
+                    Some(Ok(chunk)) => {
+                        let remaining = limit - sent;
+                        if chunk.len() > remaining {
+                            let head = chunk.slice(..remaining);
+                            Some((Ok(head), (st, limit)))
+                        } else {
+                            let next_sent = sent + chunk.len();
+                            Some((Ok(chunk), (st, next_sent)))
+                        }
+                    }
+                }
+            },
+        );
+        Body::from_stream(truncated)
+    } else {
+        Body::from_stream(upstream.bytes_stream())
+    };
+    let mut resp = Response::new(body);
     *resp.status_mut() = upstream_status;
     *resp.headers_mut() = resp_headers;
     resp
