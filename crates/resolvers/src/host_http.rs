@@ -5,10 +5,12 @@ use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use observerdl_core::branding;
 use url::Url;
 
 use crate::sandbox::SandboxConfig;
+
+const RESOLVER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 /// Error returned by the sandbox HTTP host helper.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -66,7 +68,7 @@ impl HostHttp {
             .timeout_connect(self.config.connect_timeout)
             .timeout(self.config.request_timeout)
             .redirects(0)
-            .user_agent(branding::DEFAULT_USER_AGENT)
+            .user_agent(RESOLVER_USER_AGENT)
             .build();
 
         let mut current_url = self.rewrite_url(url);

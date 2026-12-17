@@ -94,6 +94,32 @@ impl HostConnectionCaps {
         entry.learned_cap = Some(next);
         next
     }
+
+    /// Burst-aware concurrency step-down for simultaneous segment workers.
+    ///
+    /// If `learned_cap` is already strictly below `current_live` (because a sibling worker
+    /// already halved the cap moments ago during the same burst), returns that existing cap
+    /// without over-collapsing it down to `1`; otherwise halves `current_live` (floor `1`).
+    pub fn record_throttle_for_live(&self, host: &str, current_live: usize) -> usize {
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = map.entry(host.to_ascii_lowercase()).or_default();
+        let live = current_live.max(1);
+        if let Some(cap) = entry.learned_cap {
+            if live > cap {
+                return cap;
+            }
+        }
+        let baseline = entry
+            .learned_cap
+            .map(|cap| cap.min(live))
+            .unwrap_or(live);
+        let next = (baseline / 2).max(1);
+        entry.learned_cap = Some(next);
+        next
+    }
 }
 
 /// Applies default `User-Agent`, `Accept`, and optional ephemeral headers without persisting or logging them.
@@ -558,6 +584,20 @@ mod tests {
         assert_eq!(caps.effective_cap("small.example", 2), 2);
         assert_eq!(caps.record_throttle("small.example"), 1);
         assert_eq!(caps.effective_cap("small.example", 8), 1);
+    }
+
+    #[test]
+    fn test_host_connection_caps_burst_throttle_does_not_over_collapse() {
+        let caps = HostConnectionCaps::new();
+        assert_eq!(caps.effective_cap("pixeldrain.com", 8), 8);
+        // Three sibling workers hit 403 simultaneously while live shrinks 8 -> 7 -> 6:
+        assert_eq!(caps.record_throttle_for_live("pixeldrain.com", 8), 4);
+        assert_eq!(caps.record_throttle_for_live("pixeldrain.com", 7), 4);
+        assert_eq!(caps.record_throttle_for_live("pixeldrain.com", 6), 4);
+        assert_eq!(caps.effective_cap("pixeldrain.com", 8), 4);
+        // If 4 is still too many, live == 4 halves again to 2:
+        assert_eq!(caps.record_throttle_for_live("pixeldrain.com", 4), 2);
+        assert_eq!(caps.effective_cap("pixeldrain.com", 8), 2);
     }
 
     #[test]

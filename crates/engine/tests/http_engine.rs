@@ -380,3 +380,151 @@ async fn test_head_zero_content_length_image_downloads_full_body_with_mime_exten
     assert_eq!(std::fs::read(&final_path).unwrap(), png_bytes);
     server_task.abort();
 }
+
+#[tokio::test]
+async fn test_segmented_403_concurrency_cap_steps_down_and_completes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::http::{header, HeaderMap, Method, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::any;
+    use axum::Router;
+
+    struct ActiveGuard(Arc<AtomicUsize>);
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    let payload: Vec<u8> = (0..(4 * 1024 * 1024))
+        .map(|i| ((i * 29 + 7) % 251) as u8)
+        .collect();
+    let payload_for_handler = Arc::new(payload.clone());
+    let active = Arc::new(AtomicUsize::new(0));
+    let rejected_403 = Arc::new(AtomicUsize::new(0));
+    let active_for_handler = Arc::clone(&active);
+    let rejected_for_handler = Arc::clone(&rejected_403);
+
+    let app = Router::new().route(
+        "/All_DLC_4.4.1.7z",
+        any(move |method: Method, headers: HeaderMap| {
+            let body = Arc::clone(&payload_for_handler);
+            let active = Arc::clone(&active_for_handler);
+            let rejected = Arc::clone(&rejected_for_handler);
+            async move {
+                if method == Method::HEAD {
+                    return (
+                        StatusCode::OK,
+                        [
+                            (header::ACCEPT_RANGES, "bytes".to_string()),
+                            (header::CONTENT_LENGTH, body.len().to_string()),
+                        ],
+                        Vec::<u8>::new(),
+                    )
+                        .into_response();
+                }
+
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                let _guard = ActiveGuard(active);
+                if current > 3 {
+                    rejected.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::FORBIDDEN, "too many concurrent connections")
+                        .into_response();
+                }
+
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+                if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                    if let Some(spec) = range.strip_prefix("bytes=") {
+                        if let Some((start_s, end_s)) = spec.split_once('-') {
+                            let start: usize = start_s.parse().unwrap_or(0);
+                            let end: usize = end_s
+                                .parse::<usize>()
+                                .unwrap_or(body.len() - 1)
+                                .min(body.len() - 1);
+                            let slice = body[start..=end].to_vec();
+                            return (
+                                StatusCode::PARTIAL_CONTENT,
+                                [
+                                    (header::ACCEPT_RANGES, "bytes".to_string()),
+                                    (header::CONTENT_LENGTH, slice.len().to_string()),
+                                    (
+                                        header::CONTENT_RANGE,
+                                        format!("bytes {start}-{end}/{}", body.len()),
+                                    ),
+                                ],
+                                slice,
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+
+                (
+                    StatusCode::OK,
+                    [
+                        (header::ACCEPT_RANGES, "bytes".to_string()),
+                        (header::CONTENT_LENGTH, body.len().to_string()),
+                    ],
+                    (*body).clone(),
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open(&dir.path().join("state.db")).unwrap());
+    let url = format!("http://{addr}/All_DLC_4.4.1.7z");
+    let pkg = db
+        .create_package(&NewPackage {
+            name: "pixeldrain".into(),
+            dest_dir: dir.path().into(),
+            auto_extract: false,
+        })
+        .unwrap();
+    let dl = db
+        .add_download(&NewDownload {
+            package_id: pkg,
+            url: url.clone(),
+            filename: "All_DLC_4.4.1.7z".into(),
+            backend: BackendKind::HttpSegmented,
+            state: DownloadState::Queued,
+            total_bytes: None,
+        })
+        .unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let final_path = HttpSegmentedBackend::new()
+        .run(
+            TransferRequest {
+                id: dl,
+                url,
+                dest_dir: dir.path().into(),
+                filename: None,
+                max_connections: 8,
+                min_split_bytes: 512 * 1024,
+                ephemeral_headers: None,
+            },
+            TransferContext::new(db, SpeedLimiter::new(None), CancellationToken::new(), tx),
+        )
+        .await
+        .expect("403 concurrency cap should step down and complete cleanly");
+
+    assert!(
+        rejected_403.load(Ordering::SeqCst) > 0,
+        "test must exercise server-side 403 concurrency limit"
+    );
+    assert_eq!(
+        sha256(&std::fs::read(&final_path).unwrap()),
+        sha256(&payload)
+    );
+    server_task.abort();
+}

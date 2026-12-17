@@ -944,30 +944,69 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
             return Err(WorkerFailure::Fatal(TransferError::QuotaExceeded));
         }
 
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        if status == StatusCode::UNAUTHORIZED {
             params.scheduler.requeue_remaining(work.index);
             return Err(WorkerFailure::Fatal(TransferError::AuthRequired {
                 status: status.as_u16(),
             }));
         }
 
-        if matches!(
-            status,
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-        ) {
-            if let (Some(pool), Some(lease)) = (active_pool, active_lease.as_ref()) {
+        // Many hosters/CDNs (e.g. Pixeldrain, Nginx limit_conn, Cloudflare) enforce a
+        // per-IP concurrent connection limit by returning HTTP 403 once too many parallel
+        // segment workers open at once, even though probing already succeeded. Step down
+        // concurrency smoothly when multiple workers are active, and only fail as
+        // AuthRequired(403) if a single connection still receives 403.
+        let is_concurrency_403 = if status == StatusCode::FORBIDDEN {
+            let live_now = *params
+                .pool_live
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if live_now > 1 {
+                true
+            } else if params.throttle_retries.load(Ordering::SeqCst) > 0
+                && io_failures_on_segment < 3
+            {
+                // Allow a brief grace retry after retiring excess workers so closing
+                // server-side sockets settle before declaring a fatal 403.
+                io_failures_on_segment += 1;
                 params.scheduler.requeue_remaining(work.index);
-                rotate_http_proxy_or_fail(
-                    pool,
-                    lease,
-                    &params.last_proxy_error,
-                    &mut proxy_rotations_on_segment,
-                    TransferError::Network(format!("HTTP {status} via proxy")),
-                )?;
+                sleep_with_cancel(
+                    &params.parent_cancel,
+                    &params.internal_cancel,
+                    Duration::from_millis(350 * io_failures_on_segment as u64),
+                )
+                .await;
                 continue;
+            } else {
+                params.scheduler.requeue_remaining(work.index);
+                return Err(WorkerFailure::Fatal(TransferError::AuthRequired {
+                    status: status.as_u16(),
+                }));
+            }
+        } else {
+            false
+        };
+
+        if is_concurrency_403
+            || matches!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+            )
+        {
+            if !is_concurrency_403 {
+                if let (Some(pool), Some(lease)) = (active_pool, active_lease.as_ref()) {
+                    params.scheduler.requeue_remaining(work.index);
+                    rotate_http_proxy_or_fail(
+                        pool,
+                        lease,
+                        &params.last_proxy_error,
+                        &mut proxy_rotations_on_segment,
+                        TransferError::Network(format!("HTTP {status} via proxy")),
+                    )?;
+                    continue;
+                }
             }
 
-            let new_cap = params.host_caps.record_throttle(&params.host);
             params.scheduler.requeue_remaining(work.index);
             let retry_num = params.throttle_retries.fetch_add(1, Ordering::SeqCst) + 1;
             if retry_num > MAX_THROTTLE_RETRIES_TOTAL {
@@ -981,6 +1020,7 @@ async fn run_segment_worker(params: WorkerParams) -> Result<(), WorkerFailure> {
                     .pool_live
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let new_cap = params.host_caps.record_throttle_for_live(&params.host, *live);
                 if *live > new_cap && *live > 1 {
                     *live -= 1;
                     true
