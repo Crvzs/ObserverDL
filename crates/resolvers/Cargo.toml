@@ -7,7 +7,9 @@ license.workspace = true
 
 [dependencies]
 observerdl-core = { path = "../core" }
+observerdl-engine = { path = "../engine" }
 anyhow = "1"
+async-trait = "0.1"
 ed25519-dalek = "2.2"
 flate2 = "1"
 futures-util = "0.3"
@@ -22,10 +24,12 @@ serde_json = "1"
 sha2 = "0.10"
 tar = "0.4"
 thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
 url = "2"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 axum = "0.8"
 tempfile = "3"
-tokio = { version = "1", features = ["full"] }

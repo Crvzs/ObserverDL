@@ -1615,6 +1615,7 @@ name = "observerdl-resolvers"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "ed25519-dalek",
  "flate2",
@@ -1622,6 +1623,7 @@ dependencies = [
  "hex",
  "mlua",
  "observerdl-core",
+ "observerdl-engine",
  "regex",
  "reqwest",
  "scraper",
@@ -1633,8 +1635,10 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "ureq",
  "url",
+ "zip",
 ]
 
 [[package]]

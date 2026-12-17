@@ -6,7 +6,9 @@ mod host_http;
 pub mod manifest;
 pub mod registry;
 pub mod sandbox;
+pub mod tools;
 pub mod types;
+pub mod ytdlp;
 
 pub use bundle::{
     build_bundle_tarball, extract_bundle_scripts, install_verified_bundle, BundleError,
@@ -21,6 +23,11 @@ pub use manifest::{
 };
 pub use registry::{ResolverEntry, ResolverError, ResolverRegistry, ScriptSource};
 pub use sandbox::{LuaSandbox, LuaScript, SandboxConfig, SandboxError};
+pub use tools::{
+    InstallOptions, InstallReport, MediaToolManager, ResolvedTool, ToolError, ToolKind,
+    ToolOrigin,
+};
 pub use types::{
     ResolverFailure, ResolverFailureKind, ResolverItem, ResolverMeta, ResolverOutput,
 };
+pub use ytdlp::{is_video_url, YtDlpBackend, YtDlpPreset};
