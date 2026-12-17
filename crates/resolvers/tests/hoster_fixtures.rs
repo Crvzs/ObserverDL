@@ -329,6 +329,14 @@ async fn test_mediafire_page_parse_and_errors() {
                     </body></html>"#,
                 )
                 .into_response(),
+                "mib" => Html(
+                    r#"<html><body>
+                    <div class="filename">Binary.iso</div>
+                    <span class="file-size">12.5 MiB</span>
+                    <a id="downloadButton" class="btn" href="https://download.mediafire.com/mib123/Binary.iso">Download</a>
+                    </body></html>"#,
+                )
+                .into_response(),
                 "captcha" => Html(
                     r#"<html><body><div>Please complete the captcha to continue</div></body></html>"#,
                 )
@@ -364,6 +372,16 @@ async fn test_mediafire_page_parse_and_errors() {
         items[0].headers.get("Referer").map(String::as_str),
         Some("https://www.mediafire.com/")
     );
+
+    let mib_items = expect_items(
+        resolve(
+            reg.clone(),
+            "https://www.mediafire.com/file/mib/Binary.iso/file",
+        )
+        .await,
+    );
+    assert_eq!(mib_items.len(), 1);
+    assert_eq!(mib_items[0].size, Some(12 * 1024 * 1024 + 512 * 1024));
 
     expect_failure(
         resolve(
@@ -542,6 +560,15 @@ async fn test_onefichier_form_flow_and_errors() {
                         </body></html>"#,
                     )
                     .into_response(),
+                    Some("js123") => Html(
+                        r#"<html><head><title>JsFallback.7z - 1fichier.com</title></head><body>
+                        <form action="/" method="post">
+                          <input type="hidden" name="adz" value="JS1">
+                          <button type="submit">Download</button>
+                        </form>
+                        </body></html>"#,
+                    )
+                    .into_response(),
                     Some("captcha123") => Html(
                         "<html><body>Please solve the captcha (g-recaptcha)</body></html>",
                     )
@@ -557,7 +584,18 @@ async fn test_onefichier_form_flow_and_errors() {
             .post(|body: String| async move {
                 if body.contains("adz=AZ1") && body.contains("dl=DL2") {
                     Html(
-                        r#"<html><body><a class="ok" href="https://cdn.1fichier.com/dl/Archive.7z">Download</a></body></html>"#,
+                        r#"<html><body>
+                        <a href="https://1fichier.com/login">Login</a>
+                        <a class="ok" href="https://cdn.1fichier.com/dl/Archive.7z">Download</a>
+                        </body></html>"#,
+                    )
+                    .into_response()
+                } else if body.contains("adz=JS1") {
+                    Html(
+                        r#"<html><body>
+                        <a href="https://1fichier.com/register">Register</a>
+                        <script>window.location.href = "https://cdn.1fichier.com/dl/JsFallback.7z";</script>
+                        </body></html>"#,
                     )
                     .into_response()
                 } else {
@@ -579,6 +617,11 @@ async fn test_onefichier_form_flow_and_errors() {
         items[0].headers.get("Referer").map(String::as_str),
         Some("https://1fichier.com/?good123")
     );
+
+    let js_items = expect_items(resolve(reg.clone(), "https://1fichier.com/?js123").await);
+    assert_eq!(js_items.len(), 1);
+    assert_eq!(js_items[0].filename, "JsFallback.7z");
+    assert_eq!(js_items[0].url, format!("{base}/dl/JsFallback.7z"));
 
     expect_failure(
         resolve(reg.clone(), "https://1fichier.com/?captcha123").await,

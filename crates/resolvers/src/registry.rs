@@ -3,10 +3,10 @@
 use std::path::Path;
 
 use ed25519_dalek::VerifyingKey;
-use observerdl_core::sanitize::resolve_safe_child_path;
+use observerdl_core::sanitize::{resolve_safe_child_path, to_windows_long_path};
 use url::Url;
 
-use crate::embedded::{embedded_manifest, embedded_script_source, EMBEDDED_MANIFEST_JSON};
+use crate::embedded::{embedded_manifest, embedded_script_source};
 use crate::host_http::rewrite_url_with_map;
 use crate::manifest::{
     sha256_hex, verify_manifest_bytes, ManifestError, ManifestPolicy, SignedManifest,
@@ -102,15 +102,23 @@ impl ResolverRegistry {
         public_key: &VerifyingKey,
         config: SandboxConfig,
     ) -> Result<Self, ResolverError> {
-        let baseline =
-            Self::load_embedded_with_config(config.clone())?;
-        if let Some(updated) = try_load_user_bundle(
-            resolvers_dir,
-            public_key,
-            &config,
-            &baseline.bundle_version,
-        ) {
-            return Ok(updated);
+        Self::load_for_dir(resolvers_dir, Some(public_key), config)
+    }
+
+    /// Loads the embedded baseline and, when a verification key is provisioned, applies a newer
+    /// verified user bundle from `resolvers_dir`.
+    pub fn load_for_dir(
+        resolvers_dir: &Path,
+        public_key: Option<&VerifyingKey>,
+        config: SandboxConfig,
+    ) -> Result<Self, ResolverError> {
+        let baseline = Self::load_embedded_with_config(config.clone())?;
+        if let Some(key) = public_key {
+            if let Some(updated) =
+                try_load_user_bundle(resolvers_dir, key, &config, &baseline.bundle_version)
+            {
+                return Ok(updated);
+            }
         }
         Ok(baseline)
     }
@@ -213,8 +221,8 @@ fn try_load_user_bundle(
     config: &SandboxConfig,
     embedded_version: &str,
 ) -> Option<ResolverRegistry> {
-    let manifest_path = resolvers_dir.join("manifest.json");
-    let sig_path = resolvers_dir.join("manifest.json.sig");
+    let manifest_path = to_windows_long_path(&resolvers_dir.join("manifest.json"));
+    let sig_path = to_windows_long_path(&resolvers_dir.join("manifest.json.sig"));
     let manifest_bytes = std::fs::read(&manifest_path).ok()?;
     let sig_bytes = std::fs::read(&sig_path).ok()?;
     verify_manifest_bytes(public_key, &manifest_bytes, &sig_bytes).ok()?;
@@ -234,7 +242,7 @@ fn try_load_user_bundle(
     let mut entries = Vec::with_capacity(manifest.scripts.len());
     for script_entry in &manifest.scripts {
         let safe_path = resolve_safe_child_path(resolvers_dir, &script_entry.path).ok()?;
-        let source = std::fs::read_to_string(&safe_path).ok()?;
+        let source = std::fs::read_to_string(to_windows_long_path(&safe_path)).ok()?;
         let actual_hash = sha256_hex(source.as_bytes());
         if !actual_hash.eq_ignore_ascii_case(&script_entry.sha256) {
             return None;
@@ -262,9 +270,4 @@ fn try_load_user_bundle(
         bundle_version: manifest.bundle_version,
         sandbox_config: config.clone(),
     })
-}
-
-#[allow(dead_code)]
-fn _embedded_manifest_len() -> usize {
-    EMBEDDED_MANIFEST_JSON.len()
 }

@@ -12,14 +12,15 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use futures_util::StreamExt;
 use observerdl_core::branding;
-use observerdl_core::sanitize::resolve_safe_child_path;
+use observerdl_core::sanitize::{resolve_safe_child_path, to_windows_long_path};
 use reqwest::header::LOCATION;
 use url::Url;
 
 use crate::manifest::{
-    sha256_hex, validate_script_path, validate_tool_url, verify_manifest_bytes, ManifestError,
-    ManifestPolicy, ScriptEntry, SignedManifest,
+    is_known_insecure_public_key, sha256_hex, validate_script_path, validate_tool_url,
+    verify_manifest_bytes, ManifestError, ManifestPolicy, ScriptEntry, SignedManifest,
 };
+use crate::sandbox::{LuaSandbox, SandboxConfig};
 
 /// Default GitHub Releases base URL for latest signed resolver bundle assets.
 pub const DEFAULT_BUNDLE_BASE_URL: &str =
@@ -28,6 +29,8 @@ pub const DEFAULT_BUNDLE_BASE_URL: &str =
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 8 * 1024;
 const MAX_TARBALL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DECOMPRESSED_TAR_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 256;
 const MAX_SCRIPT_BYTES: usize = 512 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
@@ -45,13 +48,13 @@ pub struct BundleUpdaterConfig {
 }
 
 impl BundleUpdaterConfig {
-    /// Builds a production config (HTTPS-only) using the compiled-in public key.
-    pub fn production(base_url: impl Into<String>) -> Self {
-        Self {
+    /// Builds a production config (HTTPS-only) using the compiled-in release public key.
+    pub fn production(base_url: impl Into<String>) -> Result<Self, ManifestError> {
+        Ok(Self {
             base_url: base_url.into(),
-            public_key: crate::manifest::compiled_public_key(),
+            public_key: crate::manifest::compiled_public_key()?,
             allow_loopback_http: false,
-        }
+        })
     }
 
     /// Builds a test config allowing loopback `http://` mock servers.
@@ -120,6 +123,9 @@ pub enum BundleError {
     /// Bundle archive omitted a script declared in the signed manifest.
     #[error("bundle archive is missing script '{0}'")]
     MissingScript(String),
+    /// Extracted Lua script failed sandbox validation or declared a mismatched `meta.id`.
+    #[error("invalid resolver script in bundle: {0}")]
+    InvalidScript(String),
     /// Version string was not valid semver.
     #[error("invalid bundle version: {0}")]
     Version(String),
@@ -136,8 +142,11 @@ pub struct BundleUpdater {
 }
 
 impl BundleUpdater {
-    /// Creates a new updater after validating the base URL scheme.
+    /// Creates a new updater after validating the base URL scheme and signing key.
     pub fn new(config: BundleUpdaterConfig) -> Result<Self, BundleError> {
+        if is_known_insecure_public_key(&config.public_key) {
+            return Err(BundleError::Manifest(ManifestError::InsecurePublicKey));
+        }
         let base = config.base_url.trim_end_matches('/').to_string();
         validate_tool_url(&base, config.policy()).map_err(BundleError::Url)?;
         let client = reqwest::Client::builder()
@@ -280,14 +289,24 @@ pub fn extract_bundle_scripts(
         .map(|entry| (entry.path.as_str(), entry))
         .collect();
 
-    let decoder = GzDecoder::new(Cursor::new(tarball));
+    let decoder = LimitedReader::new(
+        GzDecoder::new(Cursor::new(tarball)),
+        MAX_DECOMPRESSED_TAR_BYTES,
+    );
     let mut archive = tar::Archive::new(decoder);
     let entries = archive
         .entries()
         .map_err(|err| BundleError::UnsafeArchive(format!("failed to read tar archive: {err}")))?;
 
     let mut extracted: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut entry_count: usize = 0;
     for entry_result in entries {
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(BundleError::UnsafeArchive(format!(
+                "archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})"
+            )));
+        }
         let mut entry = entry_result
             .map_err(|err| BundleError::UnsafeArchive(format!("invalid tar entry: {err}")))?;
         let entry_type = entry.header().entry_type();
@@ -351,26 +370,31 @@ pub fn install_verified_bundle(
     verified: &VerifiedManifest,
     tarball: &[u8],
 ) -> Result<Vec<String>, BundleError> {
-    // Validate the entire archive and checksums BEFORE touching the filesystem.
+    // Validate the entire archive, checksums, and Lua script compilation BEFORE touching disk.
     let scripts = extract_bundle_scripts(&verified.manifest, tarball)?;
+    validate_bundle_scripts(&verified.manifest, &scripts)?;
 
     let parent = resolvers_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
+    std::fs::create_dir_all(to_windows_long_path(parent))
         .map_err(|err| BundleError::Io(format!("create {}: {err}", parent.display())))?;
 
     let suffix = unique_suffix();
     let staging = parent.join(format!(".resolvers-staging-{suffix}"));
+    let staging_fs = to_windows_long_path(&staging);
     let install_result = (|| -> Result<(), BundleError> {
-        std::fs::create_dir_all(&staging).map_err(|err| {
+        std::fs::create_dir_all(&staging_fs).map_err(|err| {
             BundleError::Io(format!("create staging {}: {err}", staging.display()))
         })?;
-        std::fs::write(staging.join("manifest.json"), &verified.manifest_bytes)
-            .map_err(|err| BundleError::Io(format!("write manifest.json: {err}")))?;
         std::fs::write(
-            staging.join("manifest.json.sig"),
+            to_windows_long_path(&staging.join("manifest.json")),
+            &verified.manifest_bytes,
+        )
+        .map_err(|err| BundleError::Io(format!("write manifest.json: {err}")))?;
+        std::fs::write(
+            to_windows_long_path(&staging.join("manifest.json.sig")),
             &verified.signature_bytes,
         )
         .map_err(|err| BundleError::Io(format!("write manifest.json.sig: {err}")))?;
@@ -383,10 +407,10 @@ pub fn install_verified_bundle(
                 BundleError::UnsafeArchive(format!("unsafe script path '{}': {err}", entry.path))
             })?;
             if let Some(dir) = dest.parent() {
-                std::fs::create_dir_all(dir)
+                std::fs::create_dir_all(to_windows_long_path(dir))
                     .map_err(|err| BundleError::Io(format!("create {}: {err}", dir.display())))?;
             }
-            std::fs::write(&dest, content)
+            std::fs::write(to_windows_long_path(&dest), content)
                 .map_err(|err| BundleError::Io(format!("write {}: {err}", dest.display())))?;
         }
 
@@ -395,7 +419,7 @@ pub fn install_verified_bundle(
     })();
 
     if install_result.is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
+        let _ = std::fs::remove_dir_all(&staging_fs);
     }
     install_result?;
     Ok(verified
@@ -406,27 +430,90 @@ pub fn install_verified_bundle(
         .collect())
 }
 
+fn validate_bundle_scripts(
+    manifest: &SignedManifest,
+    scripts: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), BundleError> {
+    let sandbox = LuaSandbox::new(SandboxConfig::default());
+    for entry in &manifest.scripts {
+        let bytes = scripts
+            .get(&entry.path)
+            .ok_or_else(|| BundleError::MissingScript(entry.path.clone()))?;
+        let source = std::str::from_utf8(bytes).map_err(|err| {
+            BundleError::InvalidScript(format!("'{}' is not valid UTF-8: {err}", entry.path))
+        })?;
+        let script = sandbox.load_script(source).map_err(|err| {
+            BundleError::InvalidScript(format!("'{}' failed to load: {err}", entry.path))
+        })?;
+        let meta = script.meta().map_err(|err| {
+            BundleError::InvalidScript(format!("'{}' has invalid metadata: {err}", entry.path))
+        })?;
+        if meta.id != entry.id {
+            return Err(BundleError::InvalidScript(format!(
+                "'{}' declares meta.id='{}' but manifest expects '{}'",
+                entry.path, meta.id, entry.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+struct LimitedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R> LimitedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+        }
+    }
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max_to_read = (self.remaining.saturating_add(1)).min(buf.len() as u64) as usize;
+        let n = self.inner.read(&mut buf[..max_to_read])?;
+        if n as u64 > self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("decompressed bundle exceeds {MAX_DECOMPRESSED_TAR_BYTES} byte cap"),
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
 fn atomic_swap_dir(
     staging: &Path,
     target: &Path,
     parent: &Path,
     suffix: u64,
 ) -> Result<(), BundleError> {
-    if target.exists() {
+    let staging_fs = to_windows_long_path(staging);
+    let target_fs = to_windows_long_path(target);
+    if target_fs.exists() {
         let backup = parent.join(format!(".resolvers-backup-{suffix}"));
-        std::fs::rename(target, &backup).map_err(|err| {
+        let backup_fs = to_windows_long_path(&backup);
+        std::fs::rename(&target_fs, &backup_fs).map_err(|err| {
             BundleError::Io(format!(
                 "failed to move existing {} aside: {err}",
                 target.display()
             ))
         })?;
-        match std::fs::rename(staging, target) {
+        match std::fs::rename(&staging_fs, &target_fs) {
             Ok(()) => {
-                let _ = std::fs::remove_dir_all(&backup);
+                let _ = std::fs::remove_dir_all(&backup_fs);
                 Ok(())
             }
             Err(err) => {
-                let _ = std::fs::rename(&backup, target);
+                let _ = std::fs::rename(&backup_fs, &target_fs);
                 Err(BundleError::Io(format!(
                     "failed to install staging bundle to {}: {err}",
                     target.display()
@@ -434,7 +521,7 @@ fn atomic_swap_dir(
             }
         }
     } else {
-        std::fs::rename(staging, target).map_err(|err| {
+        std::fs::rename(&staging_fs, &target_fs).map_err(|err| {
             BundleError::Io(format!(
                 "failed to move staging bundle to {}: {err}",
                 target.display()

@@ -2,16 +2,17 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use observerdl_core::model::{BackendKind, DownloadState, SegmentState};
-use observerdl_core::sanitize::sanitize_filename;
+use observerdl_core::sanitize::{sanitize_filename, to_windows_long_path};
 use observerdl_engine::backend::{
     TransferBackend, TransferContext, TransferError, TransferEvent, TransferRequest,
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const PROGRESS_PREFIX: &str = "OBSDL|";
@@ -20,6 +21,24 @@ const PROGRESS_TEMPLATE: &str =
     "download:OBSDL|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s";
 const FINAL_PRINT_TEMPLATE: &str = "after_move:OBSDL_FINAL|%(filepath)s";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+const DB_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_PROBE_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 16 * 1024;
+
+/// Metadata and available quality presets returned by [`YtDlpBackend::probe_formats`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YtDlpProbeResult {
+    /// Video or audio title reported by `yt-dlp`.
+    pub title: Option<String>,
+    /// Preferred container extension reported by `yt-dlp`.
+    pub ext: Option<String>,
+    /// Exact or approximate total size in bytes, if reported.
+    pub total_bytes: Option<u64>,
+    /// Media duration in seconds, if reported.
+    pub duration_secs: Option<u64>,
+    /// Presets offered for this media item (for LinkGrabber format selection).
+    pub available_presets: Vec<YtDlpPreset>,
+}
 
 /// Quality/format presets exposed by the video download flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,7 +101,6 @@ const VIDEO_DOMAINS: &[&str] = &[
     "dailymotion.com",
     "facebook.com",
     "instagram.com",
-    "vimeo.com",
     "streamable.com",
 ];
 
@@ -163,26 +181,90 @@ impl YtDlpBackend {
         cmd
     }
 
-    async fn probe(&self, url: &str) -> Result<ProbeInfo, TransferError> {
+    /// Probes metadata and available quality presets for a media URL without downloading.
+    pub async fn probe_formats(&self, url: &str) -> Result<YtDlpProbeResult, TransferError> {
+        let never = CancellationToken::new();
+        self.probe_with_cancel(url, &never).await
+    }
+
+    async fn probe_with_cancel(
+        &self,
+        url: &str,
+        cancel: &CancellationToken,
+    ) -> Result<YtDlpProbeResult, TransferError> {
+        validate_ytdlp_url(url)?;
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+
         let mut cmd = self.base_command();
         cmd.arg("--dump-single-json")
             .arg("--skip-download")
             .arg("--no-warnings")
             .arg("--no-playlist")
             .arg("--ignore-config")
+            .arg("--")
             .arg(url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let output = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| TransferError::Network("yt-dlp probe timed out".to_string()))?
+        let mut child = cmd
+            .spawn()
             .map_err(|err| TransferError::Network(format!("failed to launch yt-dlp: {err}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| TransferError::Network("yt-dlp probe stdout was not piped".to_string()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| TransferError::Network("yt-dlp probe stderr was not piped".to_string()))?;
+
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stdout
+                .take(MAX_PROBE_STDOUT_BYTES as u64)
+                .read_to_end(&mut buf)
+                .await;
+            buf
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr
+                .take(MAX_STDERR_BYTES as u64)
+                .read_to_end(&mut buf)
+                .await;
+            buf
+        });
+
+        let status = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
+                return Err(TransferError::Cancelled);
+            }
+            _ = tokio::time::sleep(PROBE_TIMEOUT) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
+                return Err(TransferError::Network("yt-dlp probe timed out".to_string()));
+            }
+            res = child.wait() => {
+                res.map_err(|err| TransferError::Network(format!("failed to wait for yt-dlp probe: {err}")))?
+            }
+        };
+
+        let stdout_bytes = stdout_task.await.unwrap_or_default();
+        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             let detail = stderr.trim();
             let detail = if detail.is_empty() {
-                format!("exit status {}", output.status)
+                format!("exit status {status}")
             } else {
                 detail.lines().last().unwrap_or(detail).to_string()
             };
@@ -190,7 +272,7 @@ impl YtDlpBackend {
                 "yt-dlp probe failed: {detail}"
             )));
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
         parse_probe_json(&stdout)
     }
 
@@ -199,18 +281,19 @@ impl YtDlpBackend {
         req: &TransferRequest,
         ctx: &TransferContext,
     ) -> Result<PathBuf, TransferError> {
+        validate_ytdlp_url(&req.url)?;
         if ctx.cancel.is_cancelled() {
             return Err(TransferError::Cancelled);
         }
 
-        std::fs::create_dir_all(&req.dest_dir).map_err(|err| {
+        std::fs::create_dir_all(to_windows_long_path(&req.dest_dir)).map_err(|err| {
             TransferError::Io(format!(
                 "failed to create destination directory {}: {err}",
                 req.dest_dir.display()
             ))
         })?;
 
-        let probe = self.probe(&req.url).await?;
+        let probe = self.probe_with_cancel(&req.url, &ctx.cancel).await?;
         let probed_filename = derive_probed_filename(req.filename.as_deref(), &probe);
         let total_bytes = probe.total_bytes;
         let _ = ctx.db.update_download_metadata(
@@ -251,7 +334,8 @@ impl YtDlpBackend {
         for arg in self.preset.format_args() {
             cmd.arg(arg);
         }
-        cmd.arg(&req.url)
+        cmd.arg("--")
+            .arg(&req.url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -291,6 +375,7 @@ impl YtDlpBackend {
         let mut last_downloaded: u64 = 0;
         let mut last_total: Option<u64> = total_bytes;
         let mut last_segments: Vec<SegmentState> = Vec::new();
+        let mut last_db_checkpoint: Option<Instant> = None;
 
         loop {
             line.clear();
@@ -300,6 +385,9 @@ impl YtDlpBackend {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     let _ = stderr_task.await;
+                    if !last_segments.is_empty() {
+                        let _ = ctx.db.save_segments(req.id, &last_segments, last_downloaded);
+                    }
                     return Err(TransferError::Cancelled);
                 }
                 res = reader.read_line(&mut line) => res,
@@ -337,11 +425,17 @@ impl YtDlpBackend {
                 last_downloaded = downloaded;
                 last_total = resolved_total;
                 let segments = progress_segments(downloaded, resolved_total);
-                ctx.db
-                    .save_segments(req.id, &segments, downloaded)
-                    .map_err(|err| {
-                        TransferError::Io(format!("failed to checkpoint yt-dlp progress: {err}"))
-                    })?;
+                let should_checkpoint = last_db_checkpoint
+                    .map(|ts| ts.elapsed() >= DB_CHECKPOINT_INTERVAL)
+                    .unwrap_or(true);
+                if should_checkpoint {
+                    ctx.db
+                        .save_segments(req.id, &segments, downloaded)
+                        .map_err(|err| {
+                            TransferError::Io(format!("failed to checkpoint yt-dlp progress: {err}"))
+                        })?;
+                    last_db_checkpoint = Some(Instant::now());
+                }
                 let _ = ctx.events.send(TransferEvent::Progress {
                     downloaded_bytes: downloaded,
                     total_bytes: resolved_total,
@@ -358,6 +452,9 @@ impl YtDlpBackend {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 let _ = stderr_task.await;
+                if !last_segments.is_empty() {
+                    let _ = ctx.db.save_segments(req.id, &last_segments, last_downloaded);
+                }
                 return Err(TransferError::Cancelled);
             }
             res = child.wait() => res,
@@ -376,16 +473,27 @@ impl YtDlpBackend {
         let final_path = final_path.ok_or_else(|| {
             TransferError::Network("yt-dlp did not report a final output path".to_string())
         })?;
-        if !final_path.is_file() {
+        let final_fs = to_windows_long_path(&final_path);
+        if !final_fs.is_file() {
             return Err(TransferError::Io(format!(
                 "yt-dlp reported final path that does not exist: {}",
                 final_path.display()
             )));
         }
-        let file_size = std::fs::metadata(&final_path)
+        let file_size = std::fs::metadata(&final_fs)
             .map_err(|err| TransferError::Io(format!("failed to stat final file: {err}")))?
             .len();
         let total_bytes = if file_size > 0 { file_size } else { last_downloaded };
+        let final_leaf = final_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let _ = ctx.db.update_download_metadata(
+            req.id,
+            Some(total_bytes),
+            None,
+            None,
+            final_leaf.as_deref(),
+        );
         let completed_segments = if last_segments.is_empty() {
             vec![completed_segment(total_bytes)]
         } else {
@@ -454,14 +562,26 @@ impl TransferBackend for YtDlpBackend {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct ProbeInfo {
-    title: Option<String>,
-    ext: Option<String>,
-    total_bytes: Option<u64>,
+fn validate_ytdlp_url(url: &str) -> Result<(), TransferError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(TransferError::Network(format!(
+            "invalid yt-dlp URL {url:?}: must be an http:// or https:// URL"
+        )));
+    }
+    let parsed = Url::parse(trimmed).map_err(|err| {
+        TransferError::Network(format!("invalid yt-dlp URL {url:?}: {err}"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(TransferError::Network(format!(
+            "unsupported yt-dlp URL scheme '{}' (only http/https allowed)",
+            parsed.scheme()
+        )));
+    }
+    Ok(())
 }
 
-fn parse_probe_json(stdout: &str) -> Result<ProbeInfo, TransferError> {
+fn parse_probe_json(stdout: &str) -> Result<YtDlpProbeResult, TransferError> {
     let trimmed = stdout.trim();
     let json_text = if trimmed.starts_with('{') {
         trimmed
@@ -502,14 +622,67 @@ fn parse_probe_json(stdout: &str) -> Result<ProbeInfo, TransferError> {
                 .and_then(|v| v.as_u64())
                 .filter(|v| *v > 0)
         });
-    Ok(ProbeInfo {
+    let duration_secs = value
+        .get("duration")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.round() as u64)));
+    let available_presets = derive_available_presets(&value);
+    Ok(YtDlpProbeResult {
         title,
         ext,
         total_bytes,
+        duration_secs,
+        available_presets,
     })
 }
 
-fn derive_probed_filename(explicit: Option<&str>, probe: &ProbeInfo) -> String {
+fn derive_available_presets(value: &serde_json::Value) -> Vec<YtDlpPreset> {
+    let Some(formats) = value.get("formats").and_then(|v| v.as_array()) else {
+        return vec![
+            YtDlpPreset::Best,
+            YtDlpPreset::P1080,
+            YtDlpPreset::P720,
+            YtDlpPreset::Audio,
+        ];
+    };
+    if formats.is_empty() {
+        return vec![
+            YtDlpPreset::Best,
+            YtDlpPreset::P1080,
+            YtDlpPreset::P720,
+            YtDlpPreset::Audio,
+        ];
+    }
+
+    let mut max_height: u64 = 0;
+    let mut has_video = false;
+    let mut has_audio = false;
+    for fmt in formats {
+        let vcodec = fmt.get("vcodec").and_then(|v| v.as_str()).unwrap_or("");
+        let acodec = fmt.get("acodec").and_then(|v| v.as_str()).unwrap_or("");
+        let height = fmt.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+        if height > 0 || (!vcodec.is_empty() && !vcodec.eq_ignore_ascii_case("none")) {
+            has_video = true;
+            max_height = max_height.max(height);
+        }
+        if !acodec.is_empty() && !acodec.eq_ignore_ascii_case("none") {
+            has_audio = true;
+        }
+    }
+
+    let mut presets = vec![YtDlpPreset::Best];
+    if has_video && max_height >= 1080 {
+        presets.push(YtDlpPreset::P1080);
+    }
+    if has_video && max_height >= 720 {
+        presets.push(YtDlpPreset::P720);
+    }
+    if has_audio || !has_video {
+        presets.push(YtDlpPreset::Audio);
+    }
+    presets
+}
+
+fn derive_probed_filename(explicit: Option<&str>, probe: &YtDlpProbeResult) -> String {
     if let Some(name) = explicit {
         let trimmed = name.trim();
         if !trimmed.is_empty() {

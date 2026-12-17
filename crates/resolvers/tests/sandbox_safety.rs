@@ -398,3 +398,141 @@ fn test_host_rewrites_map_production_origin_to_mock_origin() {
         .unwrap_err();
     assert!(matches!(err, SandboxError::HttpRejected(_)), "{err:?}");
 }
+
+#[test]
+fn test_pcall_and_xpcall_cannot_bypass_instruction_budget() {
+    let sandbox = LuaSandbox::new(SandboxConfig::default());
+
+    // Normal pcall still catches ordinary Lua errors.
+    let ok: String = sandbox
+        .eval(
+            r#"
+            local ok, err = pcall(function() error("ordinary") end)
+            return tostring(ok) .. ":" .. tostring(err)
+            "#,
+        )
+        .unwrap();
+    assert!(ok.starts_with("false:") && ok.contains("ordinary"), "got: {ok}");
+
+    // Malicious pcall loop cannot swallow the instruction budget hook.
+    let err = sandbox
+        .eval::<()>(
+            r#"
+            while true do
+                pcall(function()
+                    while true do end
+                end)
+            end
+            "#,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, SandboxError::InstructionBudgetExceeded(_)),
+        "expected InstructionBudgetExceeded, got {err:?}"
+    );
+
+    // Malicious xpcall loop with custom error-swallowing handler cannot bypass either.
+    let err = sandbox
+        .eval::<()>(
+            r#"
+            while true do
+                xpcall(
+                    function() while true do end end,
+                    function() return "swallowed" end
+                )
+            end
+            "#,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, SandboxError::InstructionBudgetExceeded(_)),
+        "expected InstructionBudgetExceeded, got {err:?}"
+    );
+}
+
+#[test]
+fn test_pcall_cannot_bypass_memory_limit() {
+    let sandbox = LuaSandbox::new(SandboxConfig::default());
+    let err = sandbox
+        .eval::<()>(
+            r#"
+            while true do
+                pcall(function()
+                    local s = "xxxxxxxxxxxxxxxx"
+                    while true do
+                        s = s .. s
+                    end
+                end)
+            end
+            "#,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SandboxError::MemoryLimitExceeded(_) | SandboxError::InstructionBudgetExceeded(_)
+        ),
+        "expected memory or instruction termination, got {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cross_origin_redirect_strips_auth_and_cookie_headers() {
+    let target_router = Router::new().route(
+        "/landing",
+        get(|headers: HeaderMap| async move {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("NONE");
+            let cookie = headers
+                .get(header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("NONE");
+            let safe = headers
+                .get("x-safe")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("NONE");
+            format!("auth={auth}|cookie={cookie}|safe={safe}")
+        }),
+    );
+    let (target_base, _target_handle) = spawn_mock(target_router).await;
+    let target_url = format!("{target_base}/landing");
+
+    let start_router = Router::new().route(
+        "/start",
+        get(move || {
+            let loc = target_url.clone();
+            async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::LOCATION, header::HeaderValue::from_str(&loc).unwrap());
+                (StatusCode::FOUND, headers, Body::empty()).into_response()
+            }
+        }),
+    );
+    let (start_base, _start_handle) = spawn_mock(start_router).await;
+
+    let config = SandboxConfig {
+        allow_loopback_http: true,
+        ..Default::default()
+    };
+    let sandbox = Arc::new(LuaSandbox::new(config));
+    let body: String = tokio::task::spawn_blocking(move || {
+        sandbox
+            .eval(&format!(
+                r#"
+                local r = ctx.http_get("{start_base}/start", {{
+                    ["Authorization"] = "Bearer secret-token",
+                    ["Cookie"] = "accountToken=secret-cookie",
+                    ["X-Safe"] = "keep-me"
+                }})
+                return r.body
+                "#
+            ))
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(body, "auth=NONE|cookie=NONE|safe=keep-me");
+}

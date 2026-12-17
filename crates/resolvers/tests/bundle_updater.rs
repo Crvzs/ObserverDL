@@ -487,3 +487,118 @@ fn test_embedded_baseline_loads_five_scripts_with_matching_manifest_hashes() {
     assert!(embedded_manifest.ffmpeg_lgpl.is_some());
     assert!(config.max_response_bytes == 4 * 1024 * 1024);
 }
+
+#[test]
+fn test_known_insecure_public_keys_are_rejected() {
+    let rfc8032_seed =
+        parse_signing_key("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+            .unwrap();
+    let zero_seed = SigningKey::from_bytes(&[0u8; 32]);
+    let bundle = make_bundle("1.2.0", "custom.lua", CUSTOM_SCRIPT);
+
+    for insecure_key in [&rfc8032_seed, &zero_seed] {
+        let insecure_pub = insecure_key.verifying_key();
+        assert!(observerdl_resolvers::is_known_insecure_public_key(&insecure_pub));
+
+        let forged_sig = sign_manifest_bytes(insecure_key, &bundle.manifest_bytes);
+        let err = verify_manifest_bytes(
+            &insecure_pub,
+            &bundle.manifest_bytes,
+            encode_signature_hex(&forged_sig).as_bytes(),
+        )
+        .unwrap_err();
+        assert_eq!(err, ManifestError::InsecurePublicKey);
+
+        let updater_err = BundleUpdater::new(BundleUpdaterConfig::loopback_test(
+            "http://127.0.0.1:9",
+            insecure_pub,
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(
+                updater_err,
+                BundleError::Manifest(ManifestError::InsecurePublicKey)
+            ),
+            "expected InsecurePublicKey, got {updater_err:?}"
+        );
+    }
+
+    if observerdl_resolvers::EMBEDDED_PUBLIC_KEY_HEX.is_none() {
+        assert_eq!(
+            observerdl_resolvers::compiled_public_key().unwrap_err(),
+            ManifestError::UnprovisionedPublicKey
+        );
+    }
+}
+
+#[test]
+fn test_gzip_bomb_tar_archive_is_rejected() {
+    // 35 valid 500 KiB scripts = 17.5 MiB decompressed (> 16 MiB cap), while each script
+    // stays under the 512 KiB per-script cap and compresses to a tiny .tar.gz payload.
+    let body = vec![b'-'; 500 * 1024];
+    let body_hash = sha256_hex(&body);
+    let mut entries = Vec::new();
+    let mut files = Vec::new();
+    for idx in 0..35 {
+        let path = format!("script_{idx:02}.lua");
+        entries.push(ScriptEntry {
+            id: format!("script_{idx:02}"),
+            path: path.clone(),
+            version: Some("1.0.0".to_string()),
+            sha256: body_hash.clone(),
+        });
+        files.push((path, body.clone()));
+    }
+    let manifest = SignedManifest {
+        bundle_version: "1.2.0".to_string(),
+        scripts: entries,
+        yt_dlp: None,
+        ffmpeg_lgpl: None,
+    };
+    let bomb = build_bundle_tarball(&files).unwrap();
+    assert!(bomb.len() < 128 * 1024, "compressed bomb should be small, was {} bytes", bomb.len());
+
+    let err = extract_bundle_scripts(&manifest, &bomb).unwrap_err();
+    assert!(
+        matches!(err, BundleError::UnsafeArchive(ref msg) if msg.contains("cap") || msg.contains("invalid tar entry") || msg.contains("failed to read")),
+        "expected UnsafeArchive for gzip bomb, got {err:?}"
+    );
+}
+
+#[test]
+fn test_invalid_lua_script_in_signed_bundle_rejected_before_swap() {
+    let dir = tempdir().unwrap();
+    let resolvers_dir = dir.path().join("resolvers");
+
+    // Install a valid baseline bundle first.
+    let valid = make_bundle("1.2.0", "custom.lua", CUSTOM_SCRIPT);
+    let verified_valid = observerdl_resolvers::VerifiedManifest {
+        manifest: valid.manifest,
+        manifest_bytes: valid.manifest_bytes.clone(),
+        signature_bytes: valid.signature_bytes,
+    };
+    install_verified_bundle(&resolvers_dir, &verified_valid, &valid.tarball).unwrap();
+
+    // Now attempt to install a validly signed bundle containing a script with a mismatched meta.id.
+    let mismatched_script = r#"
+    meta = { id = "wrong_id", version = "2.1.0", domains = { "custom.test" } }
+    function can_handle(url) return true end
+    function resolve(url, ctx) return { ok = true, items = {} } end
+    "#;
+    let bad = make_bundle("1.3.0", "custom.lua", mismatched_script);
+    let verified_bad = observerdl_resolvers::VerifiedManifest {
+        manifest: bad.manifest,
+        manifest_bytes: bad.manifest_bytes,
+        signature_bytes: bad.signature_bytes,
+    };
+    let err = install_verified_bundle(&resolvers_dir, &verified_bad, &bad.tarball).unwrap_err();
+    assert!(
+        matches!(err, BundleError::InvalidScript(_)),
+        "expected InvalidScript, got {err:?}"
+    );
+    // Existing valid bundle must remain completely intact.
+    assert_eq!(
+        std::fs::read(resolvers_dir.join("manifest.json")).unwrap(),
+        valid.manifest_bytes
+    );
+}

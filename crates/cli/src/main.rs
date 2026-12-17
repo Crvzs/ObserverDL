@@ -29,8 +29,8 @@ use observerdl_engine::proxy::{ProxyEntry, ProxyPool};
 use observerdl_engine::throttle::SpeedLimiter;
 use observerdl_resolvers::{
     compiled_public_key, is_video_url, parse_verifying_key, BundleUpdater, BundleUpdaterConfig,
-    InstallOptions, MediaToolManager, ResolverOutput, ResolverRegistry, SandboxConfig,
-    SignedManifest, ToolKind, UpdateOutcome, YtDlpBackend, YtDlpPreset,
+    InstallOptions, ManifestError, MediaToolManager, ResolverOutput, ResolverRegistry,
+    SandboxConfig, SignedManifest, ToolKind, UpdateOutcome, YtDlpBackend, YtDlpPreset,
     DEFAULT_BUNDLE_BASE_URL,
 };
 use tokio::sync::mpsc;
@@ -234,7 +234,20 @@ impl TestOverrides {
         match &self.public_key_hex {
             Some(hex) => parse_verifying_key(hex)
                 .map_err(|err| anyhow::anyhow!("invalid test resolver public key: {err}")),
-            None => Ok(compiled_public_key()),
+            None => compiled_public_key().map_err(Into::into),
+        }
+    }
+
+    fn optional_verifying_key(&self) -> anyhow::Result<Option<VerifyingKey>> {
+        match &self.public_key_hex {
+            Some(hex) => parse_verifying_key(hex)
+                .map(Some)
+                .map_err(|err| anyhow::anyhow!("invalid test resolver public key: {err}")),
+            None => match compiled_public_key() {
+                Ok(key) => Ok(Some(key)),
+                Err(ManifestError::UnprovisionedPublicKey) => Ok(None),
+                Err(err) => Err(err.into()),
+            },
         }
     }
 
@@ -733,9 +746,9 @@ fn load_registry(
     paths: &ResolvedPaths,
     overrides: &TestOverrides,
 ) -> anyhow::Result<ResolverRegistry> {
-    let key = overrides.verifying_key()?;
+    let key = overrides.optional_verifying_key()?;
     let config = overrides.sandbox_config();
-    ResolverRegistry::load_with_config(&paths.resolvers_dir, &key, config)
+    ResolverRegistry::load_for_dir(&paths.resolvers_dir, key.as_ref(), config)
         .map_err(|err| anyhow::anyhow!("failed to load resolver registry: {err}"))
 }
 

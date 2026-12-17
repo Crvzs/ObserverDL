@@ -77,7 +77,6 @@ function resolve(url, ctx)
   end
 
   local html = resp.body or ""
-  local lower = string.lower(html)
   local is_quota = contains_lower(html, "too many users have viewed or downloaded")
     or contains_lower(html, "quota exceeded")
     or contains_lower(html, "download quota")

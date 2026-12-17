@@ -12,10 +12,24 @@ use crate::host_http::{is_loopback_url, validate_url_scheme};
 
 /// Compiled-in Ed25519 public key (hex) used to verify signed resolver bundles.
 ///
-/// Release builds verify updates strictly against this key. Tests and the CLI
-/// helper may pass an explicit key override instead.
-pub const EMBEDDED_PUBLIC_KEY_HEX: &str =
-    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+/// Release builds inject `OBSERVERDL_RESOLVER_PUBKEY_HEX` at compile time so no
+/// known development key is ever trusted in production binaries. Tests and the
+/// debug CLI helper pass an explicit key override instead.
+pub const EMBEDDED_PUBLIC_KEY_HEX: Option<&str> = option_env!("OBSERVERDL_RESOLVER_PUBKEY_HEX");
+
+/// Well-known RFC 8032 Section 7.1 test vector #1 public key (private seed `9d61b19d...`)
+/// and the all-zero seed `[0u8; 32]` public key.
+///
+/// Rejected unconditionally during signature verification so an unprovisioned
+/// placeholder or well-known test key can never verify forged bundles.
+pub const KNOWN_INSECURE_PUBLIC_KEY_HEXES: &[&str] = &[
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29",
+];
+
+/// SHA-256 hex digest of an empty byte slice (`""`), rejected as an unprovisioned tool placeholder.
+pub const EMPTY_SHA256_HEX: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// Manifest schema shared by the embedded baseline and signed GitHub Releases bundles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +101,14 @@ pub enum ManifestError {
     /// Public/private key hex was malformed.
     #[error("invalid key: {0}")]
     Key(String),
+    /// Release signing public key was not provisioned at build time.
+    #[error(
+        "release bundle signing public key is not provisioned in this build (compile with OBSERVERDL_RESOLVER_PUBKEY_HEX)"
+    )]
+    UnprovisionedPublicKey,
+    /// Public key matches a publicly known insecure test key (e.g., RFC 8032 vector or zero seed).
+    #[error("refusing to verify bundle with known insecure Ed25519 public key")]
+    InsecurePublicKey,
 }
 
 impl SignedManifest {
@@ -304,12 +326,23 @@ pub fn sign_manifest_bytes(key: &SigningKey, manifest_bytes: &[u8]) -> [u8; 64] 
     key.sign(manifest_bytes).to_bytes()
 }
 
+/// Returns `true` if `key` matches a publicly known insecure test key (RFC 8032 vector #1 or all-zero seed).
+pub fn is_known_insecure_public_key(key: &VerifyingKey) -> bool {
+    let hex_key = verifying_key_hex(key);
+    KNOWN_INSECURE_PUBLIC_KEY_HEXES
+        .iter()
+        .any(|known| hex_key.eq_ignore_ascii_case(known))
+}
+
 /// Verifies a detached Ed25519 signature over raw manifest bytes.
 pub fn verify_manifest_bytes(
     key: &VerifyingKey,
     manifest_bytes: &[u8],
     signature_bytes: &[u8],
 ) -> Result<(), ManifestError> {
+    if is_known_insecure_public_key(key) {
+        return Err(ManifestError::InsecurePublicKey);
+    }
     let sig_bytes = decode_signature_bytes(signature_bytes)?;
     let signature = Signature::from_bytes(&sig_bytes);
     key.verify_strict(manifest_bytes, &signature)
@@ -338,8 +371,18 @@ pub fn encode_signature_hex(sig: &[u8; 64]) -> String {
     hex::encode(sig)
 }
 
-/// Resolves the compiled-in bundle verification key.
-pub fn compiled_public_key() -> VerifyingKey {
-    parse_verifying_key(EMBEDDED_PUBLIC_KEY_HEX)
-        .expect("compiled-in resolver bundle public key must be valid Ed25519 hex")
+/// Resolves the compiled-in release bundle verification key.
+///
+/// Returns [`ManifestError::UnprovisionedPublicKey`] when `OBSERVERDL_RESOLVER_PUBKEY_HEX`
+/// was not set at build time, or [`ManifestError::InsecurePublicKey`] if it matches the
+/// all-zero-seed test key.
+pub fn compiled_public_key() -> Result<VerifyingKey, ManifestError> {
+    let Some(hex_str) = EMBEDDED_PUBLIC_KEY_HEX.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(ManifestError::UnprovisionedPublicKey);
+    };
+    let key = parse_verifying_key(hex_str)?;
+    if is_known_insecure_public_key(&key) {
+        return Err(ManifestError::InsecurePublicKey);
+    }
+    Ok(key)
 }

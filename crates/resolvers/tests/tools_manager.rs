@@ -299,3 +299,53 @@ async fn test_ffmpeg_zip_without_exe_is_rejected() {
     assert!(matches!(err, ToolError::UnsafeArchive(_)), "{err:?}");
     assert!(!tools_dir.join("ffmpeg.exe").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_empty_placeholder_sha256_rejected_before_download() {
+    let manifest = yt_manifest(
+        "http://127.0.0.1:9/unreachable-yt-dlp.exe",
+        observerdl_resolvers::EMPTY_SHA256_HEX,
+    );
+    let dir = tempdir().unwrap();
+    let tools_dir = dir.path().join("tools");
+    let manager = MediaToolManager::with_path_env(&tools_dir, None);
+    let err = manager
+        .install_from_manifest(&manifest, ToolKind::YtDlp, loopback_options())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ToolError::InvalidEntry(ref msg) if msg.contains("placeholder")),
+        "expected InvalidEntry placeholder error, got {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ffmpeg_zip_symlink_entry_is_skipped() {
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut writer = zip::ZipWriter::new(cursor);
+    let options = zip::write::SimpleFileOptions::default();
+    writer
+        .add_symlink("ffmpeg-pkg/bin/ffmpeg.exe", "/etc/passwd", options)
+        .unwrap();
+    let zip_bytes = writer.finish().unwrap().into_inner();
+
+    let mut assets = BTreeMap::new();
+    assets.insert("ffmpeg.zip".to_string(), zip_bytes.clone());
+    let (base, _handle) = spawn_assets(assets).await;
+    let mut manifest = yt_manifest("https://example.com/yt-dlp.exe", &"a".repeat(64));
+    manifest.ffmpeg_lgpl = Some(ToolEntry {
+        version: "7.1-lgpl".to_string(),
+        url: format!("{base}/ffmpeg.zip"),
+        sha256: sha256_hex(&zip_bytes),
+        license: "LGPL-3.0-or-later".to_string(),
+    });
+    let dir = tempdir().unwrap();
+    let tools_dir = dir.path().join("tools");
+    let manager = MediaToolManager::with_path_env(&tools_dir, None);
+    let err = manager
+        .install_from_manifest(&manifest, ToolKind::Ffmpeg, loopback_options())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ToolError::UnsafeArchive(_)), "{err:?}");
+    assert!(!tools_dir.join("ffmpeg.exe").exists());
+}

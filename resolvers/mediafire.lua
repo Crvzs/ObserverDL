@@ -55,13 +55,13 @@ local function parse_size(text)
   end
   local u = string.upper(unit)
   local mult = 1
-  if u == "KB" then
+  if u == "KB" or u == "KIB" then
     mult = 1024
-  elseif u == "MB" then
+  elseif u == "MB" or u == "MIB" then
     mult = 1024 * 1024
-  elseif u == "GB" then
+  elseif u == "GB" or u == "GIB" then
     mult = 1024 * 1024 * 1024
-  elseif u == "TB" then
+  elseif u == "TB" or u == "TIB" then
     mult = 1024 * 1024 * 1024 * 1024
   end
   return math.floor(value * mult + 0.5)

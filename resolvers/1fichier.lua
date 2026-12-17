@@ -9,13 +9,20 @@ meta = {
   domains = { "1fichier.com" },
 }
 
-local function host_is(url, domain)
+local function extract_host(url)
   local host = string.match(url, "^%a+://([^/?#]+)")
+  if not host then
+    return nil
+  end
+  host = string.lower(host)
+  return (string.gsub(host, ":%d+$", ""))
+end
+
+local function host_is(url, domain)
+  local host = extract_host(url)
   if not host then
     return false
   end
-  host = string.lower(host)
-  host = string.gsub(host, ":%d+$", "")
   if host == domain then
     return true
   end
@@ -196,9 +203,11 @@ function resolve(url, ctx)
         elseif string.sub(absolute, 1, 1) == "/" then
           absolute = BASE .. absolute
         end
-        if string.match(absolute, "^%a+://") and not host_is(absolute, "1fichier.com") then
+        local host = extract_host(absolute)
+        if host and host ~= "1fichier.com" and host ~= "www.1fichier.com" then
           direct_url = absolute
-          if type(anchor.text) == "string" and contains_lower(anchor.text, "download") then
+          local cls = anchor.attrs and anchor.attrs.class or ""
+          if contains_lower(cls, "ok") or (type(anchor.text) == "string" and contains_lower(anchor.text, "download")) then
             break
           end
         end
@@ -206,7 +215,7 @@ function resolve(url, ctx)
     end
   end
   if not direct_url then
-    local caps = ctx.regex_captures('location%.href%s*=%s*["\']([^"\']+)["\']', post_html)
+    local caps = ctx.regex_captures('location\\.href\\s*=\\s*["\']([^"\']+)["\']', post_html)
     if caps and caps[1] and caps[1][2] then
       direct_url = caps[1][2]
     end

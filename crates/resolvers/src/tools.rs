@@ -8,13 +8,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use observerdl_core::branding;
-use observerdl_core::sanitize::sanitize_filename;
+use observerdl_core::sanitize::{sanitize_filename, to_windows_long_path};
 use reqwest::header::LOCATION;
 use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::manifest::{
-    is_lgpl_license, validate_tool_url, ManifestPolicy, SignedManifest, ToolEntry,
+    is_lgpl_license, validate_tool_url, ManifestPolicy, SignedManifest, ToolEntry, EMPTY_SHA256_HEX,
 };
 
 const MAX_REDIRECTS: usize = 5;
@@ -256,6 +256,12 @@ impl MediaToolManager {
                 kind.manifest_key()
             )));
         }
+        if entry.sha256.trim().eq_ignore_ascii_case(EMPTY_SHA256_HEX) {
+            return Err(ToolError::InvalidEntry(format!(
+                "{}.sha256 is an unprovisioned empty-file placeholder; update the signed manifest before installing",
+                kind.manifest_key()
+            )));
+        }
         validate_tool_url(&entry.url, policy).map_err(ToolError::InvalidUrl)?;
         if kind == ToolKind::Ffmpeg && !is_lgpl_license(&entry.license) {
             return Err(ToolError::NonLgplFfmpeg(entry.license.clone()));
@@ -291,7 +297,7 @@ impl MediaToolManager {
             ToolKind::Ffmpeg => extract_ffmpeg_bytes(&bytes, options.max_bytes)?,
         };
 
-        std::fs::create_dir_all(&self.tools_dir).map_err(|err| {
+        std::fs::create_dir_all(to_windows_long_path(&self.tools_dir)).map_err(|err| {
             ToolError::Io(format!(
                 "failed to create tools directory {}: {err}",
                 self.tools_dir.display()
@@ -312,13 +318,13 @@ impl MediaToolManager {
 
 fn find_binary_in_dir(dir: &Path, kind: ToolKind) -> Option<PathBuf> {
     let primary = dir.join(kind.binary_name());
-    if primary.is_file() {
+    if to_windows_long_path(&primary).is_file() {
         return Some(primary);
     }
     #[cfg(not(windows))]
     {
         let alt = dir.join(kind.unix_binary_name());
-        if alt.is_file() {
+        if to_windows_long_path(&alt).is_file() {
             return Some(alt);
         }
     }
@@ -343,7 +349,7 @@ fn extract_ffmpeg_bytes(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, ToolE
         let mut entry = archive
             .by_index(index)
             .map_err(|err| ToolError::UnsafeArchive(format!("failed to read zip entry: {err}")))?;
-        if !entry.is_file() {
+        if !entry.is_file() || entry.is_symlink() {
             continue;
         }
         let name = entry
@@ -382,19 +388,22 @@ fn write_atomic(dir: &Path, destination: &Path, bytes: &[u8]) -> Result<(), Tool
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| sanitize_filename("tool.exe"));
     let staging = dir.join(format!(".{leaf}.staging-{suffix}"));
-    std::fs::write(&staging, bytes)
+    let staging_fs = to_windows_long_path(&staging);
+    let dest_fs = to_windows_long_path(destination);
+    std::fs::write(&staging_fs, bytes)
         .map_err(|err| ToolError::Io(format!("failed to write {}: {err}", staging.display())))?;
 
-    let result = if destination.exists() {
+    let result = if dest_fs.exists() {
         let backup = dir.join(format!(".{leaf}.backup-{suffix}"));
-        match std::fs::rename(destination, &backup) {
-            Ok(()) => match std::fs::rename(&staging, destination) {
+        let backup_fs = to_windows_long_path(&backup);
+        match std::fs::rename(&dest_fs, &backup_fs) {
+            Ok(()) => match std::fs::rename(&staging_fs, &dest_fs) {
                 Ok(()) => {
-                    let _ = std::fs::remove_file(&backup);
+                    let _ = std::fs::remove_file(&backup_fs);
                     Ok(())
                 }
                 Err(err) => {
-                    let _ = std::fs::rename(&backup, destination);
+                    let _ = std::fs::rename(&backup_fs, &dest_fs);
                     Err(ToolError::Io(format!(
                         "failed to replace {}: {err}",
                         destination.display()
@@ -407,7 +416,7 @@ fn write_atomic(dir: &Path, destination: &Path, bytes: &[u8]) -> Result<(), Tool
             ))),
         }
     } else {
-        std::fs::rename(&staging, destination).map_err(|err| {
+        std::fs::rename(&staging_fs, &dest_fs).map_err(|err| {
             ToolError::Io(format!(
                 "failed to move {} to {}: {err}",
                 staging.display(),
@@ -417,7 +426,7 @@ fn write_atomic(dir: &Path, destination: &Path, bytes: &[u8]) -> Result<(), Tool
     };
 
     if result.is_err() {
-        let _ = std::fs::remove_file(&staging);
+        let _ = std::fs::remove_file(&staging_fs);
     }
     result
 }

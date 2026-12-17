@@ -70,6 +70,8 @@ impl HostHttp {
             .build();
 
         let mut current_url = self.rewrite_url(url);
+        let initial_origin = url_origin(&current_url);
+        let mut cross_origin = false;
         let mut current_method = method.to_ascii_uppercase();
         let mut current_body = body.map(ToString::to_string);
 
@@ -82,6 +84,9 @@ impl HostHttp {
 
             let mut req = agent.request(&current_method, &current_url);
             for (name, value) in headers {
+                if cross_origin && is_sensitive_redirect_header(name) {
+                    continue;
+                }
                 req = req.set(name, value);
             }
 
@@ -112,7 +117,11 @@ impl HostHttp {
                     let joined = base
                         .join(&location)
                         .map_err(|e| HostHttpError::Rejected(format!("invalid redirect URL: {e}")))?;
-                    current_url = self.rewrite_url(joined.as_str());
+                    let next_url = self.rewrite_url(joined.as_str());
+                    if url_origin(&next_url) != initial_origin {
+                        cross_origin = true;
+                    }
+                    current_url = next_url;
                     if status == 303
                         || (matches!(status, 301 | 302)
                             && current_method.eq_ignore_ascii_case("POST"))
@@ -235,4 +244,15 @@ pub(crate) fn validate_url_scheme(url: &str, allow_loopback_http: bool) -> Resul
         )),
         other => Err(format!("unsupported URL scheme '{other}' ({url})")),
     }
+}
+
+fn url_origin(url: &str) -> Option<url::Origin> {
+    Url::parse(url).ok().map(|parsed| parsed.origin())
+}
+
+fn is_sensitive_redirect_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "authorization" | "cookie" | "proxy-authorization"
+    )
 }

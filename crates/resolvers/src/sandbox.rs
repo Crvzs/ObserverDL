@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mlua::{Debug, FromLuaMulti, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, Variadic, VmState};
+use mlua::{
+    Debug, FromLuaMulti, Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Value,
+    Variadic, VmState,
+};
 use observerdl_core::sanitize::sanitize_filename;
 use regex::Regex;
 use scraper::{Html, Selector};
@@ -148,6 +151,11 @@ impl LuaSandbox {
             ..Default::default()
         };
         lua.set_hook(triggers, move |_lua: &Lua, _debug: Debug| {
+            if hook_exhausted.load(Ordering::SeqCst) {
+                return Err(mlua::Error::RuntimeError(
+                    "observerdl_instruction_budget_exceeded".to_string(),
+                ));
+            }
             let step = u64::from(HOOK_INSTRUCTION_STEP);
             let total = hook_executed.fetch_add(step, Ordering::Relaxed) + step;
             if total > limit {
@@ -181,6 +189,47 @@ impl LuaSandbox {
             globals
                 .set(name, Value::Nil)
                 .map_err(|err| SandboxError::Lua(err.to_string()))?;
+        }
+
+        // Wrap `pcall` and `xpcall` so Lua scripts cannot catch and swallow sandbox
+        // termination errors (instruction budget or allocator memory limit).
+        for protected_name in ["pcall", "xpcall"] {
+            if let Ok(orig) = globals.get::<Function>(protected_name) {
+                let flag = Arc::clone(&exhausted);
+                let wrapped = lua
+                    .create_function(move |_lua, args: MultiValue| {
+                        if flag.load(Ordering::SeqCst) {
+                            return Err(mlua::Error::RuntimeError(
+                                "observerdl_instruction_budget_exceeded".to_string(),
+                            ));
+                        }
+                        let results: MultiValue = orig.call(args)?;
+                        if flag.load(Ordering::SeqCst) {
+                            return Err(mlua::Error::RuntimeError(
+                                "observerdl_instruction_budget_exceeded".to_string(),
+                            ));
+                        }
+                        if matches!(results.front(), Some(Value::Boolean(false))) {
+                            if let Some(Value::String(err_str)) = results.get(1) {
+                                let msg = err_str.to_string_lossy();
+                                if msg.contains("observerdl_instruction_budget_exceeded") {
+                                    flag.store(true, Ordering::SeqCst);
+                                    return Err(mlua::Error::RuntimeError(
+                                        "observerdl_instruction_budget_exceeded".to_string(),
+                                    ));
+                                }
+                                if msg.contains("not enough memory") {
+                                    return Err(mlua::Error::MemoryError(msg));
+                                }
+                            }
+                        }
+                        Ok(results)
+                    })
+                    .map_err(|err| SandboxError::Lua(err.to_string()))?;
+                globals
+                    .set(protected_name, wrapped)
+                    .map_err(|err| SandboxError::Lua(err.to_string()))?;
+            }
         }
 
         let requests_made = Arc::new(AtomicUsize::new(0));

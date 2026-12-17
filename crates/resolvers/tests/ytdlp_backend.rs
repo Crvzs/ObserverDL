@@ -223,7 +223,7 @@ async fn test_ytdlp_probe_progress_checkpoints_and_completion() {
     assert_eq!(record.state, DownloadState::Completed);
     assert_eq!(record.downloaded_bytes, 1200);
     assert_eq!(record.total_bytes, Some(1200));
-    assert_eq!(record.filename, "Demo Clip.mp4");
+    assert_eq!(record.filename, "Demo Clip [abc].mp4");
     let segments = db.load_segments(dl).unwrap();
     assert_eq!(segments.len(), 1);
     assert_eq!(segments[0].start_byte, 0);
@@ -380,4 +380,100 @@ async fn test_ytdlp_download_failure_marks_failed() {
     assert!(saw_failed);
     let record = db.get_download(dl).unwrap().unwrap();
     assert_eq!(record.state, DownloadState::Failed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ytdlp_rejects_option_injection_and_non_http_urls() {
+    let backend = YtDlpBackend::new("nonexistent-yt-dlp-binary.exe");
+    for bad_url in [
+        "--exec calc.exe",
+        "-v",
+        "file:///C:/Windows/win.ini",
+        "ftp://example.com/video.mp4",
+        "",
+    ] {
+        let err = backend.probe_formats(bad_url).await.unwrap_err();
+        assert!(
+            matches!(err, TransferError::Network(_)),
+            "url {bad_url:?}: expected validation error before launch, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ytdlp_probe_formats_returns_metadata_and_presets() {
+    const FORMATS_SCRIPT: &str = r#"
+[Console]::Out.WriteLine('{"title":"4K Sample","ext":"mp4","filesize":50000,"duration":125.4,"formats":[{"height":720,"vcodec":"avc1","acodec":"none"},{"height":1080,"vcodec":"avc1","acodec":"none"},{"vcodec":"none","acodec":"opus"}]}')
+exit 0
+"#;
+    let script_dir = tempdir().unwrap();
+    let backend = test_backend(script_dir.path(), FORMATS_SCRIPT, YtDlpPreset::Best);
+    let probe = backend
+        .probe_formats("https://youtu.be/abc123")
+        .await
+        .unwrap();
+    assert_eq!(probe.title.as_deref(), Some("4K Sample"));
+    assert_eq!(probe.ext.as_deref(), Some("mp4"));
+    assert_eq!(probe.total_bytes, Some(50000));
+    assert_eq!(probe.duration_secs, Some(125));
+    assert_eq!(
+        probe.available_presets,
+        vec![
+            YtDlpPreset::Best,
+            YtDlpPreset::P1080,
+            YtDlpPreset::P720,
+            YtDlpPreset::Audio,
+        ]
+    );
+
+    // Video capped at 720p should omit 1080p preset.
+    const HD720_SCRIPT: &str = r#"
+[Console]::Out.WriteLine('{"title":"720p Clip","ext":"webm","formats":[{"height":720,"vcodec":"vp9","acodec":"opus"}]}')
+exit 0
+"#;
+    let script_dir2 = tempdir().unwrap();
+    let backend2 = test_backend(script_dir2.path(), HD720_SCRIPT, YtDlpPreset::Best);
+    let probe2 = backend2
+        .probe_formats("https://youtu.be/hd720")
+        .await
+        .unwrap();
+    assert_eq!(
+        probe2.available_presets,
+        vec![YtDlpPreset::Best, YtDlpPreset::P720, YtDlpPreset::Audio]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ytdlp_cancel_during_slow_probe_kills_child() {
+    const SLOW_PROBE_SCRIPT: &str = r#"
+Start-Sleep -Seconds 30
+"#;
+    let script_dir = tempdir().unwrap();
+    let backend = test_backend(script_dir.path(), SLOW_PROBE_SCRIPT, YtDlpPreset::Best);
+    let (_guard, db, dl, dest) = setup_db();
+    let cancel = CancellationToken::new();
+    let cancel_handle = cancel.clone();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let ctx = TransferContext::new(db.clone(), SpeedLimiter::new(None), cancel, tx);
+    let req = TransferRequest {
+        id: dl,
+        url: "https://youtu.be/slowprobe".to_string(),
+        dest_dir: dest,
+        filename: None,
+        max_connections: 4,
+        min_split_bytes: 1024,
+        ephemeral_headers: None,
+    };
+
+    let handle = tokio::spawn(async move { backend.run(req, ctx).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cancel_handle.cancel();
+
+    let result = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("slow probe did not cancel promptly")
+        .unwrap();
+    assert!(matches!(result, Err(TransferError::Cancelled)), "{result:?}");
+    let record = db.get_download(dl).unwrap().unwrap();
+    assert_eq!(record.state, DownloadState::Paused);
 }
