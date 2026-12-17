@@ -55,6 +55,7 @@ pub struct ObserverApp {
     last_clipboard_poll: Option<Instant>,
     force_quit: bool,
     minimized_to_tray_notified: bool,
+    focus_on_first_frame: bool,
 }
 
 impl ObserverApp {
@@ -92,6 +93,7 @@ impl ObserverApp {
             last_clipboard_poll: None,
             force_quit: false,
             minimized_to_tray_notified: false,
+            focus_on_first_frame: false,
         }
     }
 
@@ -126,7 +128,15 @@ impl ObserverApp {
             last_clipboard_poll: None,
             force_quit: false,
             minimized_to_tray_notified: false,
+            focus_on_first_frame: false,
         }
+    }
+
+    /// Configures the live app to open focused on the Grabber (used by `--focus-grabber`).
+    pub fn with_grabber_focus(mut self) -> Self {
+        self.view = View::Grabber;
+        self.focus_on_first_frame = true;
+        self
     }
 
     /// Human-readable view name, useful for tests and diagnostics.
@@ -193,6 +203,13 @@ impl ObserverApp {
     /// drive the exact same UI without a coordinator or tray.
     pub fn draw(&mut self, ctx: &egui::Context) {
         self.sync_speed_input();
+        if self.focus_on_first_frame {
+            self.focus_on_first_frame = false;
+            self.view = View::Grabber;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
 
         egui::TopBottomPanel::top("observer-top-strip")
             .exact_height(44.0)
@@ -1362,6 +1379,7 @@ impl ObserverApp {
         let current = self.snapshot.settings.clone();
         let proxies = self.snapshot.proxies.clone();
         let paths = self.snapshot.paths.clone();
+        let browser_host = self.snapshot.browser_host.clone();
         let mut next = current.clone();
         let mut changed = false;
         let mut add_proxy = false;
@@ -1370,6 +1388,9 @@ impl ObserverApp {
         let mut pick_dir = false;
         let mut open_config = false;
         let mut open_data = false;
+        let mut register_browser_host = false;
+        let mut unregister_browser_host = false;
+        let mut refresh_browser_host = false;
 
         egui::ScrollArea::vertical()
             .id_salt("settings-scroll")
@@ -1601,6 +1622,91 @@ impl ObserverApp {
                 });
 
                 ui.add_space(12.0);
+                settings_section(ui, "BROWSER EXTENSION HOST (HKCU)", |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Per-user native-messaging host · no administrator rights or UAC required",
+                        )
+                        .font(theme::mono(8.0))
+                        .color(BONE_500),
+                    );
+                    ui.add_space(4.0);
+                    for entry in &browser_host.entries {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&entry.browser)
+                                    .font(theme::ui_font(11.5))
+                                    .color(BONE_300),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let status = browser_host.row_status(entry);
+                                let color = if entry.registered && entry.points_to_expected {
+                                    VERDIGRIS
+                                } else if entry.registered {
+                                    YELLOW
+                                } else {
+                                    BONE_500
+                                };
+                                ui.label(
+                                    RichText::new(status)
+                                        .font(theme::mono(8.5))
+                                        .color(color),
+                                );
+                            });
+                        });
+                    }
+                    theme::hairline(ui);
+                    kv(
+                        ui,
+                        "Chromium extension ID",
+                        &browser_host.chromium_extension_id,
+                    );
+                    kv(ui, "Firefox add-on ID", &browser_host.firefox_extension_id);
+                    if !browser_host.host_exe.as_os_str().is_empty() {
+                        kv(
+                            ui,
+                            "Native host exe",
+                            &browser_host.host_exe.display().to_string(),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if theme::button(ui, "Register Browser Host", ButtonKind::Primary, true)
+                            .clicked()
+                        {
+                            register_browser_host = true;
+                        }
+                        if theme::button(
+                            ui,
+                            "Unregister Browser Host",
+                            ButtonKind::Danger,
+                            browser_host.entries.iter().any(|entry| entry.registered),
+                        )
+                        .clicked()
+                        {
+                            unregister_browser_host = true;
+                        }
+                        if theme::small(ui, "REFRESH").clicked() {
+                            refresh_browser_host = true;
+                        }
+                    });
+                    if let Some(note) = &browser_host.status_note {
+                        ui.label(
+                            RichText::new(note)
+                                .font(theme::mono(8.0))
+                                .color(BONE_300),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Load extension/chromium in Chrome, Edge, or Brave, or extension/firefox in Firefox. Host manifests live under the app data folder; registry writes target HKCU only.",
+                        )
+                        .font(theme::mono(8.0))
+                        .color(BONE_500),
+                    );
+                });
+
+                ui.add_space(12.0);
                 settings_section(ui, "LOCAL DATA", |ui| {
                     kv(ui, "Config", &paths.config_dir.display().to_string());
                     kv(ui, "Data", &paths.data_dir.display().to_string());
@@ -1653,6 +1759,15 @@ impl ObserverApp {
         }
         if open_data {
             self.open_folder_or_notify(&paths.data_dir);
+        }
+        if refresh_browser_host {
+            self.dispatch(UiCommand::RefreshBrowserHostStatus);
+        }
+        if register_browser_host {
+            self.dispatch(UiCommand::RegisterBrowserHost);
+        }
+        if unregister_browser_host {
+            self.dispatch(UiCommand::UnregisterBrowserHost);
         }
         if changed {
             if next.global_speed_limit_bps != current.global_speed_limit_bps {
@@ -1872,6 +1987,12 @@ impl ObserverApp {
         };
         if let Some(snapshot) = coordinator.try_recv_snapshot() {
             self.snapshot = snapshot;
+        }
+        if coordinator.take_focus_grabber_request() {
+            self.view = View::Grabber;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
         // System tray menu & icon click events.

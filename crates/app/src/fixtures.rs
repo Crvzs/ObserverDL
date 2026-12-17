@@ -7,8 +7,8 @@ use observerdl_core::settings::Settings;
 use observerdl_resolvers::YtDlpPreset;
 
 use crate::snapshot::{
-    Badge, DownloadView, LogEntry, LogLevel, PackageView, PathsView, RegistryView,
-    ResolverEntryView, SourceKind, ToolView, ToolsView, UiSnapshot, View,
+    Badge, BrowserHostEntryView, BrowserHostView, DownloadView, LogEntry, LogLevel, PackageView,
+    PathsView, RegistryView, ResolverEntryView, SourceKind, ToolView, ToolsView, UiSnapshot, View,
 };
 
 /// Fixture bundle returned for a screenshot state.
@@ -149,6 +149,31 @@ fn base_snapshot() -> UiSnapshot {
         registry: registry_fixture(),
         tools: tools_fixture(),
         paths: base_paths(),
+        browser_host: BrowserHostView {
+            host_exe: PathBuf::from(r"C:\Users\Alex\AppData\Local\ObserverDL\observerdl-native-host.exe"),
+            manifest_dir: PathBuf::from(r"C:\Users\Alex\AppData\Roaming\ObserverDL\native-host"),
+            entries: observerdl_native_host::registration::BrowserKind::ALL
+                .iter()
+                .map(|browser| BrowserHostEntryView {
+                    browser: browser.display_name().to_string(),
+                    registered: matches!(
+                        browser,
+                        observerdl_native_host::registration::BrowserKind::Chrome
+                            | observerdl_native_host::registration::BrowserKind::Firefox
+                    ),
+                    points_to_expected: matches!(
+                        browser,
+                        observerdl_native_host::registration::BrowserKind::Chrome
+                            | observerdl_native_host::registration::BrowserKind::Firefox
+                    ),
+                    manifest_path: None,
+                })
+                .collect(),
+            chromium_extension_id:
+                observerdl_native_host::registration::CHROMIUM_EXTENSION_ID.to_string(),
+            firefox_extension_id: observerdl_core::branding::FIREFOX_EXTENSION_ID.to_string(),
+            status_note: None,
+        },
         aggregate_speed_bps: 0,
         engine_state: crate::snapshot::EngineState::Idle,
         log: log_fixture(),

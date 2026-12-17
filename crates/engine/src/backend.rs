@@ -68,6 +68,9 @@ pub enum TransferError {
     /// Server rejected credentials or session cookie (e.g. HTTP 401/403).
     #[error("authentication required (HTTP {status})")]
     AuthRequired { status: u16 },
+    /// Server returned an HTML login page instead of the expected file.
+    #[error("login page returned instead of a downloadable file")]
+    LoginPageDetected,
     /// Remote validator (`ETag` or `Last-Modified`) changed across resume.
     #[error("remote resource changed")]
     RemoteChanged,

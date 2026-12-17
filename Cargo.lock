@@ -3302,6 +3302,7 @@ dependencies = [
  "egui",
  "observerdl-core",
  "observerdl-engine",
+ "observerdl-native-host",
  "observerdl-resolvers",
  "png",
  "rfd",

@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 observerdl-core = { path = "../core" }
 observerdl-engine = { path = "../engine" }
+observerdl-native-host = { path = "../native-host" }
 observerdl-resolvers = { path = "../resolvers" }
 anyhow = "1"
 arboard = "3.7"

@@ -8,7 +8,7 @@ use observerdl_core::model::EphemeralRequestHeaders;
 use observerdl_core::sanitize::sanitize_filename;
 use percent_encoding::percent_decode_str;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG,
     LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
 };
 use reqwest::{RequestBuilder, Response, StatusCode};
@@ -178,6 +178,9 @@ pub(crate) async fn probe_url_classified(
                 ProbeFailure::Fatal(err)
             });
         }
+        if is_html_login_response(head_resp.headers(), url) {
+            return Err(ProbeFailure::Fatal(TransferError::LoginPageDetected));
+        }
         return Ok(extract_probe_result(&head_resp, url, false));
     }
 
@@ -219,9 +222,45 @@ pub(crate) async fn probe_url_classified(
         });
     }
 
+    if get_status.is_success() && is_html_login_response(get_resp.headers(), url) {
+        drop(get_resp);
+        return Err(ProbeFailure::Fatal(TransferError::LoginPageDetected));
+    }
+
     let result = extract_probe_result(&get_resp, url, true);
     drop(get_resp);
     Ok(result)
+}
+
+/// Heuristic for a browser-style HTML login page returned instead of a file.
+///
+/// Explicit attachments (`Content-Disposition`) and URLs that intentionally point
+/// at `.html`/`.htm` files are left downloadable; any other `text/html` probe
+/// response is treated as an authentication wall so browser catches can hand
+/// the URL back to the browser once.
+pub(crate) fn is_html_login_response(
+    headers: &reqwest::header::HeaderMap,
+    url: &str,
+) -> bool {
+    if headers.get(CONTENT_DISPOSITION).is_some() {
+        return false;
+    }
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+    let is_html = matches!(
+        content_type.as_deref(),
+        Some("text/html") | Some("application/xhtml+xml")
+    );
+    if !is_html {
+        return false;
+    }
+    let path = Url::parse(url)
+        .ok()
+        .map(|parsed| parsed.path().to_ascii_lowercase())
+        .unwrap_or_default();
+    !(path.ends_with(".html") || path.ends_with(".htm"))
 }
 
 fn extract_probe_result(resp: &Response, original_url: &str, from_range_get: bool) -> ProbeResult {
@@ -463,6 +502,30 @@ mod tests {
             true,
         );
         assert!(rns_probe.supports_ranges);
+    }
+
+    #[test]
+    fn test_html_login_page_is_detected_but_html_attachments_are_allowed() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "text/html; charset=utf-8".parse().unwrap());
+        assert!(is_html_login_response(
+            &headers,
+            "https://example.test/download"
+        ));
+        assert!(!is_html_login_response(
+            &headers,
+            "https://example.test/report.html"
+        ));
+
+        let mut attachment = headers.clone();
+        attachment.insert(
+            CONTENT_DISPOSITION,
+            "attachment; filename=\"login.html\"".parse().unwrap(),
+        );
+        assert!(!is_html_login_response(
+            &attachment,
+            "https://example.test/download"
+        ));
     }
 
     #[test]

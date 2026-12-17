@@ -53,6 +53,14 @@ struct Cli {
     /// Screenshot viewport size as WIDTHxHEIGHT (default 1280x800).
     #[arg(long, value_name = "WxH", default_value = "1280x800")]
     screenshot_size: String,
+
+    /// Launch hidden/minimized to the system tray (used for quiet browser catch auto-launch).
+    #[arg(long)]
+    start_minimized: bool,
+
+    /// Launch visible and focused on the Grabber view (used for context-menu links).
+    #[arg(long)]
+    focus_grabber: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -67,18 +75,24 @@ fn main() -> anyhow::Result<()> {
         None => AppPaths::resolve_default().context("failed to resolve application paths")?,
     };
 
-    let config = CoordinatorConfig::new(paths).with_system_toasts(true);
+    let config = CoordinatorConfig::new(paths)
+        .with_system_toasts(true)
+        .with_browser_bridge(true);
     let mut handle = CoordinatorHandle::start(config).context("failed to start coordinator")?;
     let initial = handle
         .take_initial_snapshot()
         .unwrap_or_else(UiSnapshot::default);
 
+    let start_minimized = cli.start_minimized;
+    let focus_grabber = cli.focus_grabber && !start_minimized;
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(branding::APP_NAME)
             .with_icon(Arc::new(observerdl_app::theme::app_icon()))
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([1024.0, 680.0]),
+            .with_min_inner_size([1024.0, 680.0])
+            .with_visible(!start_minimized)
+            .with_active(focus_grabber),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: wgpu_options(),
         ..Default::default()
@@ -90,7 +104,13 @@ fn main() -> anyhow::Result<()> {
         Box::new(move |cc| {
             observerdl_app::theme::install(&cc.egui_ctx);
             let _ = observerdl_app::tray::install_tray();
-            Ok(Box::new(ObserverApp::live(handle, initial)))
+            let app = ObserverApp::live(handle, initial);
+            let app = if focus_grabber {
+                app.with_grabber_focus()
+            } else {
+                app
+            };
+            Ok(Box::new(app))
         }),
     );
     result.map_err(|err| anyhow::anyhow!("failed to run desktop window: {err}"))

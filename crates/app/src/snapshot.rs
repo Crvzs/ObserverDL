@@ -435,6 +435,95 @@ pub struct PathsView {
     pub is_portable: bool,
 }
 
+/// Per-browser `HKCU` native-messaging registration status shown in Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserHostEntryView {
+    pub browser: String,
+    pub registered: bool,
+    pub points_to_expected: bool,
+    pub manifest_path: Option<String>,
+}
+
+/// Live browser extension host registration status and fixed extension IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserHostView {
+    pub host_exe: PathBuf,
+    pub manifest_dir: PathBuf,
+    pub entries: Vec<BrowserHostEntryView>,
+    pub chromium_extension_id: String,
+    pub firefox_extension_id: String,
+    pub status_note: Option<String>,
+}
+
+impl Default for BrowserHostView {
+    fn default() -> Self {
+        Self {
+            host_exe: PathBuf::new(),
+            manifest_dir: PathBuf::new(),
+            entries: observerdl_native_host::registration::BrowserKind::ALL
+                .iter()
+                .map(|browser| BrowserHostEntryView {
+                    browser: browser.display_name().to_string(),
+                    registered: false,
+                    points_to_expected: false,
+                    manifest_path: None,
+                })
+                .collect(),
+            chromium_extension_id:
+                observerdl_native_host::registration::CHROMIUM_EXTENSION_ID.to_string(),
+            firefox_extension_id: observerdl_core::branding::FIREFOX_EXTENSION_ID.to_string(),
+            status_note: None,
+        }
+    }
+}
+
+impl BrowserHostView {
+    /// Converts live registration status into the UI snapshot view.
+    pub fn from_status(
+        status: &observerdl_native_host::registration::RegistrationStatus,
+        note: Option<String>,
+    ) -> Self {
+        Self {
+            host_exe: status.host_exe.clone(),
+            manifest_dir: status.manifest_dir.clone(),
+            entries: status
+                .entries
+                .iter()
+                .map(|entry| BrowserHostEntryView {
+                    browser: entry.browser.display_name().to_string(),
+                    registered: entry.registered,
+                    points_to_expected: entry.points_to_expected,
+                    manifest_path: entry.manifest_path.as_ref().map(|path| path.display().to_string()),
+                })
+                .collect(),
+            chromium_extension_id:
+                observerdl_native_host::registration::CHROMIUM_EXTENSION_ID.to_string(),
+            firefox_extension_id: observerdl_core::branding::FIREFOX_EXTENSION_ID.to_string(),
+            status_note: note,
+        }
+    }
+
+    /// True when every supported browser key points at the current host executable.
+    pub fn all_registered(&self) -> bool {
+        !self.entries.is_empty()
+            && self
+                .entries
+                .iter()
+                .all(|entry| entry.registered && entry.points_to_expected)
+    }
+
+    /// Human-readable status for one browser row.
+    pub fn row_status(&self, entry: &BrowserHostEntryView) -> &'static str {
+        if entry.registered && entry.points_to_expected {
+            "REGISTERED"
+        } else if entry.registered {
+            "STALE — RE-REGISTER"
+        } else {
+            "NOT REGISTERED"
+        }
+    }
+}
+
 /// Complete snapshot sent from the coordinator to the UI thread.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiSnapshot {
@@ -447,6 +536,7 @@ pub struct UiSnapshot {
     pub registry: RegistryView,
     pub tools: ToolsView,
     pub paths: PathsView,
+    pub browser_host: BrowserHostView,
     pub aggregate_speed_bps: u64,
     pub engine_state: EngineState,
     pub log: Vec<LogEntry>,
@@ -463,6 +553,7 @@ impl Default for UiSnapshot {
             registry: RegistryView::default(),
             tools: ToolsView::default(),
             paths: PathsView::default(),
+            browser_host: BrowserHostView::default(),
             aggregate_speed_bps: 0,
             engine_state: EngineState::Idle,
             log: Vec::new(),

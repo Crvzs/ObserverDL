@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +26,11 @@ use observerdl_core::model::{
 use observerdl_core::paths::AppPaths;
 use observerdl_core::sanitize::{resolve_safe_child_path, sanitize_filename, to_windows_long_path};
 use observerdl_core::settings::Settings;
+use observerdl_native_host::pipe as bridge_pipe;
+use observerdl_native_host::protocol::{self as bridge_protocol, BridgeRequest, BridgeResponse};
+use observerdl_native_host::registration::{
+    self as host_registration, RegistrationOptions, RegistrationStatus,
+};
 use observerdl_engine::archive::{
     extract_package_force, process_completed_package, PackageExtractOutcome,
 };
@@ -42,16 +48,21 @@ use observerdl_resolvers::{
     UpdateOutcome, YtDlpBackend, YtDlpPreset, YtDlpProbeResult, DEFAULT_BUNDLE_BASE_URL,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::linkgrabber::{
-    classify_url, resolve_hoster, stage_direct, stage_failure, LinkClass, StagedPackage,
+    classify_url, derive_initial_filename, resolve_hoster, stage_direct, stage_failure, LinkClass,
+    StagedPackage,
 };
 use crate::snapshot::{
-    Badge, DownloadView, EngineState, LogEntry, LogLevel, PackageView, PathsView, RegistryView,
-    ResolverEntryView, SourceKind, ToastMessage, ToolView, ToolsView, UiSnapshot,
+    Badge, BrowserHostView, DownloadView, EngineState, LogEntry, LogLevel, PackageView, PathsView,
+    RegistryView, ResolverEntryView, SourceKind, ToastMessage, ToolView, ToolsView, UiSnapshot,
 };
 use crate::urls::extract_http_urls;
+
+/// How long a browser catch waits for its probe outcome before replying `Accepted`.
+const CATCH_SETTLE_TIMEOUT_MS: u64 = 1_500;
 
 /// Commands accepted by the coordinator actor.
 #[derive(Debug, Clone)]
@@ -114,6 +125,12 @@ pub enum UiCommand {
     },
     /// Write the session log to a file.
     ExportLog(PathBuf),
+    /// Re-read live HKCU browser native-messaging registration status.
+    RefreshBrowserHostStatus,
+    /// Register Chromium + Firefox native-messaging hosts under HKCU.
+    RegisterBrowserHost,
+    /// Remove HKCU native-messaging hosts and generated manifest files.
+    UnregisterBrowserHost,
     /// Dismiss in-app toasts.
     ClearToasts,
     /// Cancel active transfers, flush checkpoints, and exit the actor.
@@ -142,6 +159,11 @@ enum InternalEvent {
     },
     ResolverUpdate(Result<UpdateOutcome, String>),
     ToolsInstalled(Result<Vec<InstallReport>, String>),
+    BridgeRequest {
+        request: BridgeRequest,
+        reply: oneshot::Sender<BridgeResponse>,
+    },
+    CatchDeadline(DownloadId),
 }
 
 /// Construction options for the coordinator actor.
@@ -159,6 +181,8 @@ pub struct CoordinatorConfig {
     pub verifying_key: Option<VerifyingKey>,
     /// Optional URL rewrites for manifest tool artifacts (loopback tests).
     pub tool_url_rewrites: BTreeMap<String, String>,
+    /// Named pipe for the browser bridge; `None` disables it (tests/screenshots default off).
+    pub bridge_pipe_name: Option<String>,
 }
 
 impl CoordinatorConfig {
@@ -171,12 +195,25 @@ impl CoordinatorConfig {
             allow_loopback_http: false,
             verifying_key: None,
             tool_url_rewrites: BTreeMap::new(),
+            bridge_pipe_name: None,
         }
     }
 
     /// Enables real Windows toasts for the live desktop app.
     pub fn with_system_toasts(mut self, enabled: bool) -> Self {
         self.enable_system_toasts = enabled;
+        self
+    }
+
+    /// Enables the browser bridge on an explicit pipe name (tests use unique names).
+    pub fn with_bridge_pipe_name(mut self, pipe_name: impl Into<String>) -> Self {
+        self.bridge_pipe_name = Some(pipe_name.into());
+        self
+    }
+
+    /// Enables or disables the per-user browser bridge pipe.
+    pub fn with_browser_bridge(mut self, enabled: bool) -> Self {
+        self.bridge_pipe_name = enabled.then(bridge_pipe::default_pipe_name);
         self
     }
 }
@@ -188,6 +225,7 @@ pub struct CoordinatorHandle {
     initial_snapshot: Option<UiSnapshot>,
     join: Option<std::thread::JoinHandle<()>>,
     shutdown_sent: bool,
+    focus_grabber: Arc<AtomicBool>,
 }
 
 impl CoordinatorHandle {
@@ -196,6 +234,8 @@ impl CoordinatorHandle {
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let (snapshots_tx, mut snapshots_rx) = mpsc::unbounded_channel();
         let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let focus_grabber = Arc::new(AtomicBool::new(false));
+        let focus_for_thread = focus_grabber.clone();
 
         let join = std::thread::Builder::new()
             .name("observerdl-coordinator".to_string())
@@ -213,14 +253,18 @@ impl CoordinatorHandle {
                 };
                 runtime.block_on(async move {
                     let (internal_tx, internal_rx) = mpsc::unbounded_channel();
-                    let mut coordinator =
-                        match Coordinator::new(config, snapshots_tx.clone(), internal_tx) {
-                            Ok(coordinator) => coordinator,
-                            Err(err) => {
-                                let _ = init_tx.send(Err(format!("{err:#}")));
-                                return;
-                            }
-                        };
+                    let mut coordinator = match Coordinator::new(
+                        config,
+                        snapshots_tx.clone(),
+                        internal_tx,
+                        focus_for_thread,
+                    ) {
+                        Ok(coordinator) => coordinator,
+                        Err(err) => {
+                            let _ = init_tx.send(Err(format!("{err:#}")));
+                            return;
+                        }
+                    };
                     let _ = snapshots_tx.send(coordinator.build_snapshot());
                     let _ = init_tx.send(Ok(()));
                     coordinator.run(commands_rx, internal_rx).await;
@@ -248,7 +292,13 @@ impl CoordinatorHandle {
             initial_snapshot,
             join: Some(join),
             shutdown_sent: false,
+            focus_grabber,
         })
+    }
+
+    /// Returns `true` once when a bridge `GrabLinks` request asked the UI to raise on Grabber.
+    pub fn take_focus_grabber_request(&self) -> bool {
+        self.focus_grabber.swap(false, Ordering::SeqCst)
     }
 
     /// Sends a command to the actor. Returns `false` if the coordinator has stopped.
@@ -336,6 +386,11 @@ struct ActiveTask {
     cancel: CancellationToken,
 }
 
+struct PendingCatch {
+    reply: Option<oneshot::Sender<BridgeResponse>>,
+    url: String,
+}
+
 struct Coordinator {
     db: Arc<Database>,
     paths: AppPaths,
@@ -355,6 +410,12 @@ struct Coordinator {
     download_meta: HashMap<DownloadId, DownloadMeta>,
     live: HashMap<DownloadId, LiveProgress>,
     active: HashMap<DownloadId, ActiveTask>,
+    pending_catches: HashMap<DownloadId, PendingCatch>,
+    focus_grabber: Arc<AtomicBool>,
+    registration_options: RegistrationOptions,
+    browser_host_status: RegistrationStatus,
+    browser_host_note: Option<String>,
+    bridge_task: Option<tokio::task::JoinHandle<()>>,
     log: Vec<LogEntry>,
     toasts: Vec<ToastMessage>,
     internal_tx: UnboundedSender<InternalEvent>,
@@ -392,6 +453,7 @@ impl Coordinator {
         config: CoordinatorConfig,
         snapshot_tx: UnboundedSender<UiSnapshot>,
         internal_tx: UnboundedSender<InternalEvent>,
+        focus_grabber: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
         std::fs::create_dir_all(to_windows_long_path(&config.paths.config_dir()))?;
         std::fs::create_dir_all(to_windows_long_path(&config.paths.data_dir()))?;
@@ -429,6 +491,11 @@ impl Coordinator {
         ));
         let mega = Arc::new(MegaBackend::new(proxy_pool.clone(), net_watcher.clone()));
         let tools = MediaToolManager::new(config.paths.tools_dir());
+        let registration_options = RegistrationOptions::new(
+            host_registration::default_native_host_exe_path(),
+            config.paths.config_dir().join("native-host"),
+        );
+        let browser_host_status = host_registration::status(&registration_options);
 
         let mut coordinator = Self {
             db,
@@ -449,11 +516,19 @@ impl Coordinator {
             download_meta: HashMap::new(),
             live: HashMap::new(),
             active: HashMap::new(),
+            pending_catches: HashMap::new(),
+            focus_grabber,
+            registration_options,
+            browser_host_status,
+            browser_host_note: None,
+            bridge_task: None,
             log: Vec::new(),
             toasts: Vec::new(),
             internal_tx,
             snapshot_tx,
         };
+
+        coordinator.start_bridge_listener();
 
         if recovered > 0 {
             coordinator.log(
@@ -473,6 +548,40 @@ impl Coordinator {
             ),
         );
         Ok(coordinator)
+    }
+
+    fn start_bridge_listener(&mut self) {
+        let Some(pipe_name) = self.config.bridge_pipe_name.clone() else {
+            return;
+        };
+        #[cfg(windows)]
+        {
+            match bridge_pipe::create_pipe_server(&pipe_name, true) {
+                Ok(first_server) => {
+                    let internal_tx = self.internal_tx.clone();
+                    let loop_name = pipe_name.clone();
+                    let task = tokio::spawn(async move {
+                        serve_bridge_pipe(first_server, loop_name, internal_tx).await;
+                    });
+                    self.bridge_task = Some(task);
+                    self.log(LogLevel::Info, "Browser bridge named pipe listening");
+                }
+                Err(err) => {
+                    self.log(
+                        LogLevel::Warn,
+                        format!("Browser bridge pipe unavailable: {err}"),
+                    );
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pipe_name;
+            self.log(
+                LogLevel::Warn,
+                "Browser bridge named pipe is only supported on Windows",
+            );
+        }
     }
 
     fn log(&mut self, level: LogLevel, message: impl Into<String>) {
@@ -655,6 +764,10 @@ impl Coordinator {
             registry: self.registry_view(),
             tools: self.tools_view(),
             paths: self.paths_view(),
+            browser_host: BrowserHostView::from_status(
+                &self.browser_host_status,
+                self.browser_host_note.clone(),
+            ),
             aggregate_speed_bps: 0,
             engine_state: EngineState::Idle,
             log: self.log.clone(),
@@ -690,6 +803,9 @@ impl Coordinator {
                 command = commands_rx.recv() => {
                     match command {
                         Some(UiCommand::Shutdown) | None => {
+                            if let Some(task) = self.bridge_task.take() {
+                                task.abort();
+                            }
                             self.cancel_all();
                             self.wait_for_active_shutdown(&mut internal_rx).await;
                             shutdown = true;
@@ -721,6 +837,9 @@ impl Coordinator {
                     }
                 }
             }
+        }
+        if let Some(task) = self.bridge_task.take() {
+            task.abort();
         }
     }
 
@@ -823,7 +942,11 @@ impl Coordinator {
     async fn handle_internal(&mut self, event: InternalEvent) {
         match event {
             InternalEvent::Transfer(download_id, transfer_event) => {
+                let probed = matches!(transfer_event, TransferEvent::Probed { .. });
                 self.apply_transfer_event(download_id, transfer_event);
+                if probed {
+                    self.settle_catch_accepted(download_id);
+                }
             }
             InternalEvent::TransferFinished {
                 download_id,
@@ -832,6 +955,9 @@ impl Coordinator {
             } => {
                 self.active.remove(&download_id);
                 self.live.remove(&download_id);
+                // Ephemeral browser headers live only for this single transfer.
+                self.wipe_ephemeral_headers(download_id);
+                let pending = self.pending_catches.remove(&download_id);
                 let record = self.db.get_download(download_id).ok().flatten();
                 let filename = record
                     .as_ref()
@@ -839,19 +965,99 @@ impl Coordinator {
                     .unwrap_or_else(|| format!("download #{download_id}"));
                 match result {
                     Ok(_) => {
+                        if let Some(pending) = pending {
+                            if let Some(reply) = pending.reply {
+                                let _ = reply.send(BridgeResponse::accepted_catch(download_id.0));
+                            }
+                        }
                         self.log(LogLevel::Info, format!("Completed {filename}"));
                         self.maybe_postprocess_package(package_id).await;
                     }
                     Err(TransferError::Cancelled) => {
+                        if let Some(pending) = pending {
+                            if let Some(reply) = pending.reply {
+                                let _ = reply.send(BridgeResponse::rejected(
+                                    "ObserverDL paused the download",
+                                ));
+                            }
+                        }
                         self.log(LogLevel::Info, format!("Paused {filename}"));
                     }
                     Err(TransferError::QuotaExceeded) => {
+                        if let Some(pending) = pending {
+                            if let Some(reply) = pending.reply {
+                                let _ = reply.send(BridgeResponse::rejected(
+                                    "provider quota/bandwidth limit reached",
+                                ));
+                            }
+                        }
                         self.log(
                             LogLevel::Warn,
                             format!("Paused {filename} — provider quota/bandwidth limit reached"),
                         );
                     }
+                    Err(TransferError::AuthRequired { status }) => {
+                        let reason = format!("Browser session required (HTTP {status})");
+                        if let Some(pending) = pending {
+                            self.issue_catch_bypass(pending, &reason);
+                            self.log(
+                                LogLevel::Warn,
+                                format!(
+                                    "Browser catch for {filename} needs browser authentication (HTTP {status}); handed back to the browser"
+                                ),
+                            );
+                            self.toast(
+                                "Browser session required",
+                                format!("Handed {filename} back to the browser"),
+                                false,
+                            );
+                        } else {
+                            self.log(
+                                LogLevel::Error,
+                                format!("Download failed for {filename}: authentication required (HTTP {status})"),
+                            );
+                            self.toast(
+                                "Download failed",
+                                format!("{filename}: authentication required (HTTP {status})"),
+                                true,
+                            );
+                        }
+                    }
+                    Err(TransferError::LoginPageDetected) => {
+                        let reason = "Browser login page detected".to_string();
+                        if let Some(pending) = pending {
+                            self.issue_catch_bypass(pending, &reason);
+                            self.log(
+                                LogLevel::Warn,
+                                format!(
+                                    "Browser catch for {filename} returned an HTML login page; handed back to the browser"
+                                ),
+                            );
+                            self.toast(
+                                "Browser login required",
+                                format!("Handed {filename} back to the browser"),
+                                false,
+                            );
+                        } else {
+                            self.log(
+                                LogLevel::Error,
+                                format!("Download failed for {filename}: login page returned instead of a file"),
+                            );
+                            self.toast(
+                                "Download failed",
+                                format!("{filename}: login page returned instead of a file"),
+                                true,
+                            );
+                        }
+                    }
                     Err(err) => {
+                        if let Some(pending) = pending {
+                            if let Some(reply) = pending.reply {
+                                let _ = reply.send(BridgeResponse::rejected(format!(
+                                    "ObserverDL could not complete the download ({err})"
+                                )));
+                            }
+                        }
                         self.log(
                             LogLevel::Error,
                             format!("Download failed for {filename}: {err}"),
@@ -859,6 +1065,12 @@ impl Coordinator {
                         self.toast("Download failed", format!("{filename}: {err}"), true);
                     }
                 }
+            }
+            InternalEvent::BridgeRequest { mut request, reply } => {
+                self.handle_bridge_request(&mut request, reply).await;
+            }
+            InternalEvent::CatchDeadline(download_id) => {
+                self.settle_catch_accepted(download_id);
             }
             InternalEvent::HosterResolved { url, result } => match result {
                 Ok(packages) => {
@@ -1042,6 +1254,207 @@ impl Coordinator {
                 }
             },
         }
+    }
+
+    fn settle_catch_accepted(&mut self, download_id: DownloadId) {
+        if let Some(pending) = self.pending_catches.remove(&download_id) {
+            if let Some(reply) = pending.reply {
+                let _ = reply.send(BridgeResponse::accepted_catch(download_id.0));
+            }
+        }
+    }
+
+    fn issue_catch_bypass(&mut self, pending: PendingCatch, reason: &str) {
+        if let Some(reply) = pending.reply {
+            let _ = reply.send(BridgeResponse::bypass_required(pending.url, reason));
+        }
+    }
+
+    fn wipe_ephemeral_headers(&mut self, download_id: DownloadId) {
+        if let Some(meta) = self.download_meta.get_mut(&download_id) {
+            if let Some(headers) = meta.ephemeral_headers.as_mut() {
+                headers.wipe();
+            }
+            meta.ephemeral_headers = None;
+        }
+    }
+
+    async fn handle_bridge_request(
+        &mut self,
+        request: &mut BridgeRequest,
+        reply: oneshot::Sender<BridgeResponse>,
+    ) {
+        match request {
+            BridgeRequest::Ping => {
+                let _ = reply.send(BridgeResponse::pong());
+            }
+            BridgeRequest::GrabLinks { urls, page_url } => {
+                let urls = std::mem::take(urls);
+                let _ = page_url.take();
+                let response = self.handle_bridge_grab_links(urls).await;
+                let _ = reply.send(response);
+            }
+            BridgeRequest::CatchDownload {
+                url,
+                filename,
+                referer,
+                user_agent,
+                cookie,
+            } => {
+                let url = std::mem::take(url);
+                let filename = filename.take();
+                let referer = referer.take();
+                let user_agent = user_agent.take();
+                let cookie = cookie.take();
+                self.handle_bridge_catch_download(
+                    url, filename, referer, user_agent, cookie, reply,
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn handle_bridge_grab_links(&mut self, urls: Vec<String>) -> BridgeResponse {
+        if urls.is_empty() {
+            return BridgeResponse::rejected("no valid links to stage");
+        }
+        let staged_count = urls.len();
+        self.handle_command(UiCommand::AddLinks(urls.join("\n"))).await;
+        self.focus_grabber.store(true, Ordering::SeqCst);
+        BridgeResponse::accepted_grab(staged_count)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_bridge_catch_download(
+        &mut self,
+        url: String,
+        filename: Option<String>,
+        referer: Option<String>,
+        user_agent: Option<String>,
+        cookie: Option<String>,
+        reply: oneshot::Sender<BridgeResponse>,
+    ) {
+        let requested_name = filename
+            .as_deref()
+            .map(sanitize_filename)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| derive_initial_filename(&url));
+        let filename = sanitize_filename(&requested_name);
+        let filename = if filename.is_empty() {
+            "download".to_string()
+        } else {
+            filename
+        };
+        let ephemeral_headers = if referer.is_some() || user_agent.is_some() || cookie.is_some() {
+            Some(EphemeralRequestHeaders {
+                referer,
+                user_agent,
+                cookie,
+            })
+        } else {
+            None
+        };
+        let dest_dir = self.settings.default_download_dir.clone();
+        let package_id = match self.db.create_package(&NewPackage {
+            name: filename.clone(),
+            dest_dir,
+            auto_extract: self.settings.auto_extract_archives,
+        }) {
+            Ok(id) => id,
+            Err(err) => {
+                self.log(
+                    LogLevel::Error,
+                    format!("Failed to stage browser catch \"{filename}\": {err}"),
+                );
+                let _ = reply.send(BridgeResponse::rejected(
+                    "ObserverDL could not create a download package",
+                ));
+                return;
+            }
+        };
+        self.package_meta.insert(
+            package_id,
+            PackageMeta {
+                source: Some(SourceKind::Direct),
+                badge: Some(Badge::Online),
+                extraction_note: None,
+            },
+        );
+        let record = NewDownload {
+            package_id,
+            url: url.clone(),
+            filename: filename.clone(),
+            backend: BackendKind::HttpSegmented,
+            state: DownloadState::Grabbed,
+            total_bytes: None,
+        };
+        let download_id = match self.db.add_download(&record) {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = self.db.delete_package(package_id);
+                self.package_meta.remove(&package_id);
+                self.log(
+                    LogLevel::Error,
+                    format!("Failed to stage browser catch \"{filename}\": {err}"),
+                );
+                let _ = reply.send(BridgeResponse::rejected(
+                    "ObserverDL could not create a download item",
+                ));
+                return;
+            }
+        };
+        self.download_meta.insert(
+            download_id,
+            DownloadMeta {
+                source: SourceKind::Direct,
+                badge: Badge::Online,
+                preset: YtDlpPreset::Best,
+                available_presets: Vec::new(),
+                status_note: None,
+                ephemeral_headers,
+            },
+        );
+        self.pending_catches.insert(
+            download_id,
+            PendingCatch {
+                reply: Some(reply),
+                url: url.clone(),
+            },
+        );
+        self.log(
+            LogLevel::Info,
+            format!("Browser catch accepted: {filename}"),
+        );
+        self.toast(
+            format!("Downloading {filename}..."),
+            "Started quietly from the browser",
+            false,
+        );
+        self.start_download(download_id).await;
+
+        let failed_immediately = self
+            .db
+            .get_download(download_id)
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.state == DownloadState::Failed);
+        if failed_immediately {
+            if let Some(pending) = self.pending_catches.remove(&download_id) {
+                if let Some(reply) = pending.reply {
+                    let _ = reply.send(BridgeResponse::rejected(
+                        "ObserverDL could not start the download",
+                    ));
+                }
+            }
+            self.wipe_ephemeral_headers(download_id);
+            return;
+        }
+
+        let internal_tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(CATCH_SETTLE_TIMEOUT_MS)).await;
+            let _ = internal_tx.send(InternalEvent::CatchDeadline(download_id));
+        });
     }
 
     async fn handle_command(&mut self, command: UiCommand) {
@@ -1354,6 +1767,73 @@ impl Coordinator {
                             format!("Failed to export session log: {err}"),
                         );
                         self.toast("Log export failed", err.to_string(), true);
+                    }
+                }
+            }
+            UiCommand::RefreshBrowserHostStatus => {
+                self.browser_host_status = host_registration::status(&self.registration_options);
+                self.browser_host_note = Some(if self.browser_host_status.all_registered() {
+                    "Browser host registered for Chrome, Edge, Brave, and Firefox".to_string()
+                } else if self.browser_host_status.any_registered() {
+                    "Some browser hosts need re-registering to point at this copy".to_string()
+                } else {
+                    "Browser host is not registered for this user".to_string()
+                });
+            }
+            UiCommand::RegisterBrowserHost => {
+                match host_registration::register_host(&self.registration_options) {
+                    Ok(status) => {
+                        self.browser_host_status = status;
+                        self.browser_host_note =
+                            Some("Registered under HKCU (no admin required)".to_string());
+                        self.log(
+                            LogLevel::Info,
+                            "Registered browser extension host under HKCU for Chrome, Edge, Brave, and Firefox",
+                        );
+                        self.toast(
+                            "Browser host registered",
+                            "HKCU native messaging ready for Chrome, Edge, Brave, and Firefox",
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        self.browser_host_status =
+                            host_registration::status(&self.registration_options);
+                        self.browser_host_note = Some(format!("Registration failed: {err}"));
+                        self.log(
+                            LogLevel::Error,
+                            format!("Failed to register browser host: {err}"),
+                        );
+                        self.toast("Could not register browser host", err.to_string(), true);
+                    }
+                }
+            }
+            UiCommand::UnregisterBrowserHost => {
+                match host_registration::unregister_host(&self.registration_options) {
+                    Ok(()) => {
+                        self.browser_host_status =
+                            host_registration::status(&self.registration_options);
+                        self.browser_host_note =
+                            Some("Unregistered from HKCU and removed host manifests".to_string());
+                        self.log(
+                            LogLevel::Info,
+                            "Unregistered browser extension host from HKCU",
+                        );
+                        self.toast(
+                            "Browser host unregistered",
+                            "Removed HKCU native messaging keys and manifests",
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        self.browser_host_status =
+                            host_registration::status(&self.registration_options);
+                        self.browser_host_note = Some(format!("Unregister failed: {err}"));
+                        self.log(
+                            LogLevel::Error,
+                            format!("Failed to unregister browser host: {err}"),
+                        );
+                        self.toast("Could not unregister browser host", err.to_string(), true);
                     }
                 }
             }
@@ -2104,6 +2584,69 @@ fn rewrite_manifest_tool_urls(
         tool.url = rewrite(&tool.url);
     }
     manifest
+}
+
+#[cfg(windows)]
+async fn serve_bridge_pipe(
+    mut server: tokio::net::windows::named_pipe::NamedPipeServer,
+    pipe_name: String,
+    internal_tx: UnboundedSender<InternalEvent>,
+) {
+    loop {
+        if server.connect().await.is_err() {
+            return;
+        }
+        let connected = server;
+        let tx = internal_tx.clone();
+        tokio::spawn(async move {
+            handle_bridge_connection(connected, tx).await;
+        });
+        server = match bridge_pipe::create_pipe_server(&pipe_name, false) {
+            Ok(next) => next,
+            Err(_) => return,
+        };
+    }
+}
+
+#[cfg(windows)]
+async fn handle_bridge_connection(
+    mut pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+    internal_tx: UnboundedSender<InternalEvent>,
+) {
+    let response = match bridge_protocol::read_frame_async(&mut pipe).await {
+        Ok(Some(mut bytes)) => {
+            let parsed = bridge_protocol::parse_request_json(&bytes);
+            bridge_protocol::wipe_bytes(&mut bytes);
+            match parsed {
+                Ok(request) => {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    if internal_tx
+                        .send(InternalEvent::BridgeRequest {
+                            request,
+                            reply: reply_tx,
+                        })
+                        .is_err()
+                    {
+                        BridgeResponse::rejected("ObserverDL is shutting down")
+                    } else {
+                        match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+                            Ok(Ok(response)) => response,
+                            Ok(Err(_)) => {
+                                BridgeResponse::rejected("ObserverDL closed the browser bridge")
+                            }
+                            Err(_) => {
+                                BridgeResponse::rejected("ObserverDL did not respond in time")
+                            }
+                        }
+                    }
+                }
+                Err(reason) => BridgeResponse::rejected(reason),
+            }
+        }
+        Ok(None) => return,
+        Err(err) => BridgeResponse::rejected(format!("invalid bridge frame: {err}")),
+    };
+    let _ = bridge_protocol::write_frame_async(&mut pipe, &response).await;
 }
 
 #[cfg(test)]

@@ -1,0 +1,389 @@
+//! End-to-end named-pipe browser bridge tests (100% offline loopback fixtures).
+
+#![cfg(windows)]
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use observerdl_app::coordinator::{CoordinatorConfig, CoordinatorHandle, UiCommand};
+use observerdl_app::snapshot::UiSnapshot;
+use observerdl_core::model::DownloadState;
+use observerdl_core::paths::AppPaths;
+use observerdl_engine::testserver::{MockHttpServer, MockServerConfig};
+use observerdl_native_host::client::deliver_request;
+use observerdl_native_host::pipe;
+use observerdl_native_host::protocol::{
+    read_frame_async, write_frame_async, BridgeRequest, BridgeResponse, MAX_FRAME_BYTES,
+};
+use tempfile::tempdir;
+
+static PIPE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_pipe_name() -> String {
+    let id = PIPE_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!(r"\\.\pipe\observerdl-test-bridge-{}-{}-{}", std::process::id(), id, nanos)
+}
+
+fn start(paths: AppPaths, pipe_name: &str) -> CoordinatorHandle {
+    let config = CoordinatorConfig::new(paths)
+        .with_system_toasts(false)
+        .with_bridge_pipe_name(pipe_name);
+    CoordinatorHandle::start(config).expect("start coordinator with bridge")
+}
+
+async fn wait_for<F>(handle: &mut CoordinatorHandle, label: &str, mut predicate: F) -> UiSnapshot
+where
+    F: FnMut(&UiSnapshot) -> bool,
+{
+    match tokio::time::timeout(
+        Duration::from_secs(20),
+        handle.wait_for_snapshot(|snapshot| predicate(snapshot)),
+    )
+    .await
+    {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => panic!("coordinator stopped while waiting for {label}"),
+        Err(_) => panic!("timed out waiting for {label}"),
+    }
+}
+
+async fn configure_downloads(handle: &mut CoordinatorHandle, out_dir: &Path) {
+    let initial = handle.take_initial_snapshot().expect("initial snapshot");
+    let mut next = initial.settings.clone();
+    next.default_download_dir = out_dir.to_path_buf();
+    next.max_connections_per_file = 2;
+    next.auto_extract_archives = false;
+    next.delete_archives_after_extract = false;
+    assert!(handle.send(UiCommand::UpdateSettings(next)));
+    wait_for(handle, "settings saved", |snapshot| {
+        snapshot.settings.default_download_dir == out_dir
+            && !snapshot.settings.auto_extract_archives
+    })
+    .await;
+}
+
+fn snapshot_contains_secret(snapshot: &UiSnapshot, secret: &str) -> bool {
+    let mut haystack = String::new();
+    for entry in &snapshot.log {
+        haystack.push_str(&entry.message);
+        haystack.push('\n');
+    }
+    for toast in &snapshot.toasts {
+        haystack.push_str(&toast.title);
+        haystack.push('\n');
+        haystack.push_str(&toast.body);
+        haystack.push('\n');
+    }
+    for package in &snapshot.packages {
+        haystack.push_str(&package.name);
+        haystack.push('\n');
+        if let Some(note) = &package.extraction_note {
+            haystack.push_str(note);
+            haystack.push('\n');
+        }
+        for download in &package.downloads {
+            haystack.push_str(&download.filename);
+            haystack.push('\n');
+            haystack.push_str(&download.url);
+            haystack.push('\n');
+            if let Some(note) = &download.status_note {
+                haystack.push_str(note);
+                haystack.push('\n');
+            }
+        }
+    }
+    haystack.contains(secret)
+}
+
+fn directory_contains_secret(root: &Path, secret: &str) -> Vec<String> {
+    let needle = secret.as_bytes();
+    let mut hits = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                if bytes
+                    .windows(needle.len())
+                    .any(|window| window == needle)
+                {
+                    hits.push(path.display().to_string());
+                }
+            }
+        }
+    }
+    hits
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ping_returns_pong_over_real_named_pipe() {
+    let dir = tempdir().unwrap();
+    let pipe_name = unique_pipe_name();
+    let mut handle = start(AppPaths::from_data_dir(dir.path()), &pipe_name);
+    let host_exe = Path::new(r"C:\ObserverDL\observerdl-native-host.exe");
+
+    let response = deliver_request(&pipe_name, BridgeRequest::Ping, host_exe, false).await;
+    match response {
+        BridgeResponse::Pong { version, app_name } => {
+            assert_eq!(app_name, "ObserverDL");
+            assert!(!version.is_empty());
+        }
+        other => panic!("expected Pong, got {other:?}"),
+    }
+
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_download_with_ephemeral_cookie_completes_without_persisting_cookie() {
+    let payload = vec![0x5Au8; 192 * 1024];
+    let cookie = "session=bridge-cookie-9f3a";
+    let server = MockHttpServer::start(MockServerConfig {
+        body: payload.clone(),
+        support_ranges: true,
+        require_cookie: Some(cookie.to_string()),
+        ..Default::default()
+    })
+    .await;
+
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("app-data");
+    let out_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let paths = AppPaths::from_data_dir(data_dir.clone());
+    let pipe_name = unique_pipe_name();
+    let mut handle = start(paths.clone(), &pipe_name);
+    configure_downloads(&mut handle, &out_dir).await;
+
+    let host_exe = Path::new(r"C:\ObserverDL\observerdl-native-host.exe");
+    let request = BridgeRequest::CatchDownload {
+        url: server.url("/secret.bin"),
+        filename: Some("secret.bin".into()),
+        referer: Some("https://portal.test/".into()),
+        user_agent: Some("BridgeTest/1.0".into()),
+        cookie: Some(cookie.into()),
+    };
+    let response = deliver_request(&pipe_name, request, host_exe, false).await;
+    assert!(
+        matches!(
+            &response,
+            BridgeResponse::Accepted {
+                mode,
+                download_id: Some(_),
+                ..
+            } if mode == "catch"
+        ),
+        "expected Accepted catch, got {response:?}"
+    );
+
+    let completed = wait_for(&mut handle, "caught download completed", |snapshot| {
+        snapshot.completed_count() == 1
+    })
+    .await;
+    let downloaded = out_dir.join("secret.bin");
+    assert_eq!(std::fs::read(&downloaded).unwrap(), payload);
+
+    // Ephemeral cookie must never be written to SQLite, settings, or snapshot logs/toasts.
+    assert!(!snapshot_contains_secret(&completed, cookie));
+    assert!(!snapshot_contains_secret(&completed, "bridge-cookie"));
+    let settings_raw = std::fs::read_to_string(paths.settings_path()).unwrap();
+    assert!(!settings_raw.contains("bridge-cookie"));
+    let hits = directory_contains_secret(&data_dir, "bridge-cookie-9f3a");
+    assert!(
+        hits.is_empty(),
+        "cookie leaked into persisted files: {hits:?}"
+    );
+    let out_hits = directory_contains_secret(&out_dir, "bridge-cookie-9f3a");
+    assert!(out_hits.is_empty(), "cookie leaked into output files: {out_hits:?}");
+
+    // Sanity check the database actually contains the download row (just not the cookie).
+    let mut db_bytes = std::fs::read(paths.db_path()).unwrap();
+    let db_file_name = paths
+        .db_path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let wal_path = paths
+        .db_path()
+        .with_file_name(format!("{db_file_name}-wal"));
+    if let Ok(wal) = std::fs::read(&wal_path) {
+        db_bytes.extend_from_slice(&wal);
+    }
+    assert!(String::from_utf8_lossy(&db_bytes).contains("secret.bin"));
+
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_download_401_returns_bypass_required_and_wipes_cookie() {
+    let cookie = "session=expired-browser-cookie-77";
+    let server = MockHttpServer::start(MockServerConfig {
+        body: b"protected payload".to_vec(),
+        support_ranges: true,
+        require_cookie: Some("required=different".to_string()),
+        ..Default::default()
+    })
+    .await;
+
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("app-data");
+    let out_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let paths = AppPaths::from_data_dir(data_dir.clone());
+    let pipe_name = unique_pipe_name();
+    let mut handle = start(paths.clone(), &pipe_name);
+    configure_downloads(&mut handle, &out_dir).await;
+
+    let url = server.url("/protected.bin");
+    let host_exe = Path::new(r"C:\ObserverDL\observerdl-native-host.exe");
+    let request = BridgeRequest::CatchDownload {
+        url: url.clone(),
+        filename: Some("protected.bin".into()),
+        referer: Some("https://portal.test/".into()),
+        user_agent: Some("BridgeTest/1.0".into()),
+        cookie: Some(cookie.into()),
+    };
+    let response = deliver_request(&pipe_name, request, host_exe, false).await;
+    match response {
+        BridgeResponse::BypassRequired {
+            url: returned_url,
+            token,
+            reason,
+            ttl_secs,
+        } => {
+            assert_eq!(returned_url, url);
+            assert!(!token.is_empty());
+            assert_eq!(token.len(), 32);
+            assert!(reason.contains("401"), "unexpected reason: {reason}");
+            assert_eq!(ttl_secs, 60);
+        }
+        other => panic!("expected BypassRequired, got {other:?}"),
+    }
+
+    let failed = wait_for(&mut handle, "401 catch marked failed", |snapshot| {
+        snapshot.packages.iter().any(|package| {
+            package
+                .downloads
+                .iter()
+                .any(|download| download.state == DownloadState::Failed)
+        }) && snapshot
+            .log
+            .iter()
+            .any(|entry| entry.message.contains("browser authentication"))
+    })
+    .await;
+    assert!(!snapshot_contains_secret(&failed, cookie));
+    assert!(!snapshot_contains_secret(&failed, "expired-browser-cookie"));
+    assert!(failed
+        .log
+        .iter()
+        .any(|entry| entry.message.contains("browser authentication")));
+    let settings_raw = std::fs::read_to_string(paths.settings_path()).unwrap();
+    assert!(!settings_raw.contains("expired-browser-cookie"));
+    let hits = directory_contains_secret(&data_dir, "expired-browser-cookie-77");
+    assert!(hits.is_empty(), "cookie leaked into persisted files: {hits:?}");
+
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grab_links_stages_in_grabber_and_emits_focus_signal() {
+    let dir = tempdir().unwrap();
+    let out_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let paths = AppPaths::from_data_dir(dir.path().join("app-data"));
+    let pipe_name = unique_pipe_name();
+    let mut handle = start(paths, &pipe_name);
+    configure_downloads(&mut handle, &out_dir).await;
+    assert!(!handle.take_focus_grabber_request());
+
+    let host_exe = Path::new(r"C:\ObserverDL\observerdl-native-host.exe");
+    let response = deliver_request(
+        &pipe_name,
+        BridgeRequest::GrabLinks {
+            urls: vec![
+                "https://example.invalid/files/One.zip".into(),
+                "https://example.invalid/files/Two.zip".into(),
+            ],
+            page_url: Some("https://example.invalid/".into()),
+        },
+        host_exe,
+        false,
+    )
+    .await;
+    assert_eq!(
+        response,
+        BridgeResponse::Accepted {
+            mode: "grab".into(),
+            download_id: None,
+            staged_count: Some(2),
+        }
+    );
+    assert!(handle.take_focus_grabber_request());
+    assert!(!handle.take_focus_grabber_request());
+
+    let staged = wait_for(&mut handle, "two links staged in Grabber", |snapshot| {
+        snapshot.grabber_count() == 2
+    })
+    .await;
+    assert_eq!(staged.packages.len(), 2);
+    assert!(staged
+        .packages
+        .iter()
+        .all(|package| package.all_grabbed()));
+
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_and_invalid_frames_are_rejected_cleanly_over_pipe() {
+    let dir = tempdir().unwrap();
+    let pipe_name = unique_pipe_name();
+    let mut handle = start(AppPaths::from_data_dir(dir.path()), &pipe_name);
+
+    // Oversized frame: only the length prefix is needed; server must reject before allocation.
+    let mut client = pipe::connect_pipe(&pipe_name).expect("connect oversized client");
+    let prefix = (MAX_FRAME_BYTES as u32 + 1).to_le_bytes();
+    use tokio::io::AsyncWriteExt as _;
+    client.write_all(&prefix).await.unwrap();
+    client.flush().await.unwrap();
+    let mut client = client;
+    let payload = read_frame_async(&mut client)
+        .await
+        .unwrap()
+        .expect("rejection frame");
+    let response: BridgeResponse = serde_json::from_slice(&payload).unwrap();
+    assert!(matches!(response, BridgeResponse::Rejected { .. }));
+
+    // Invalid schema (file:// URL) gets a clean Rejected response.
+    let mut client = pipe::connect_pipe(&pipe_name).expect("connect invalid client");
+    let invalid = serde_json::json!({
+        "type": "catch_download",
+        "url": "file:///C:/Windows/win.ini"
+    });
+    write_frame_async(&mut client, &invalid).await.unwrap();
+    let payload = read_frame_async(&mut client)
+        .await
+        .unwrap()
+        .expect("rejection frame");
+    let response: BridgeResponse = serde_json::from_slice(&payload).unwrap();
+    match response {
+        BridgeResponse::Rejected { reason } => {
+            assert!(reason.contains("scheme") || reason.contains("http"), "{reason}");
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+    }
+
+    handle.shutdown();
+}
