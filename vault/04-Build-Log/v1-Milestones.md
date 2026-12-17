@@ -14,7 +14,21 @@ Back to [[00-Home]]. Live table: [[Roadmap.base]].
 2. **[[M2-Mega-Proxy-Pool]]** *(Completed)* — Native [[Mega-Protocol]] public file/folder decryption, streaming AES-128-CTR offset math & chunked CBC-MAC verification, HTTP `509` clean pause + Win32 local IP/route change auto-resume, DPAPI-protected BYO HTTP/SOCKS5 proxy pool, multi-part archive extractor (`.zip`, `.7z`, `.rar`) with zip-slip safety and `PasswordNeeded` handling, and CLI Mega/proxy/extract wiring.
 3. **[[M3-Lua-Resolvers-Media]]** *(Completed)* — Locked-down `mlua` sandbox ([[Lua-Resolvers]]), Ed25519-signed GitHub Releases bundle loader, v1 hoster scripts ([[MediaFire]], [[Gofile]], [[Pixeldrain]], [[Google-Drive]], [[1Fichier]]), and on-demand checksum-verified `yt-dlp` + LGPL `ffmpeg`.
 4. **[[M4-Browser-Bridge-Extractor|M4: Observer OS UI]]** *(Completed)* — [[Observer-OS-UI]] (`eframe`/`egui` + `wgpu` DX12/WARP), Observer OS theme & fonts, Grabber/Downloads/Completed/Resolvers/Settings views, collapsible detail drawer, system tray + Windows toasts, and `--screenshot` verification pipeline.
-5. **[[M5-Observer-OS-UI-Release|M5: Browser Bridge & Release]]** *(Planned)* — Unpacked MV3 browser extension + `crates/native-host` named-pipe bridge ([[Browser-Bridge]]) with ephemeral session cookies, plus Inno Setup installer, portable zip, `SHA256SUMS.txt`, notices, and Winget manifest.
+5. **[[M5-Observer-OS-UI-Release|M5: Browser Bridge & Release]]** *(Completed)* — Unpacked MV3 browser extension + `crates/native-host` named-pipe bridge ([[Browser-Bridge]]) with ephemeral session cookies, plus Inno Setup installer, portable zip, `SHA256SUMS.txt`, notices, and Winget manifest.
+
+## M5 Completion Criteria & Verified Commands
+
+- **Criteria met:**
+  - `crates/native-host` (`observerdl_native_host` / `observerdl-native-host.exe`): 1 MiB-capped length-prefixed JSON framing, strict http/https + header validation, cookie-redacting `Debug`, volatile secret wipe/drop, per-user SID-hashed named pipe with explicit SYSTEM + current-user DACL, bounded sibling auto-launch (`--start-minimized` / `--focus-grabber`), deterministic Chromium ID derivation (`hkmpepnonfpmdgmflficndmognnfpkcp`) matching `allowed_origins`, Firefox `observerdl@crvzs.xyz` matching `allowed_extensions`, and isolated `HKCU` register/unregister/status helpers for Chrome/Edge/Brave/Firefox.
+  - Live `crates/app` bridge in `Coordinator`: `Ping`/`Pong`, quiet ephemeral-cookie `CatchDownload` auto-start with `Accepted`/`BypassRequired` (401/403 + HTML login detection, 60 s one-time token) and immediate header wipe, `GrabLinks` staging + Grabber raise/focus signal, CLI `--start-minimized` / `--focus-grabber`, and Settings **BROWSER EXTENSION HOST (HKCU)** live status + register/unregister controls.
+  - Unpacked MV3 extension (`extension/chromium`, `extension/firefox`, canonical `extension/shared`, `extension/README.md`): `downloads.onCreated` interception with one-time bypass map, context menu *Send to ObserverDL*, popup status/toggle/send-tab, icons and manifests validated by Rust tests.
+  - Release packaging: `LICENSE`, `NOTICE`, `THIRD_PARTY.md`, `SOURCE-OFFER.md`, per-user `installer/observerdl.iss` (HKCU only, AUMID `ObserverDL.ObserverDL`, uninstall cleanup), `scripts/build-release.ps1` (4 binaries, optional resolver pubkey, `portable.flag` zip, optional Inno build, `SHA256SUMS.txt`, PowerShell parser test), `winget/Crvzs.ObserverDL/0.1.0/` multi-file manifests, and `.github/workflows/ci.yml`.
+  - Offline end-to-end named-pipe tests prove cookie catch completion with zero cookie bytes in SQLite/settings/`UiSnapshot.log`/data files, 401 `BypassRequired` with token + cookie wipe, `GrabLinks` focus signal, and oversized/invalid frame rejection; vault notes synced and `vault_integrity` passing.
+- **Verified commands:**
+  - `cargo test --workspace --all-features`
+  - `cargo test --workspace`
+  - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
 
 ## M4 Completion Criteria & Verified Commands
 
