@@ -11,10 +11,23 @@ Back to [[00-Home]]. Live table: [[Roadmap.base]].
 ## Milestone Breakdown
 
 1. **[[M1-Foundation-HTTP-Engine]]** *(Completed)* — Git repository, Cargo workspace, Obsidian second-brain `vault/`, `crates/core` domain + SQLite WAL store + DPAPI + portable path boundaries, `crates/engine` dynamic segmented HTTP downloader with work-stealing, NTFS sparse `.part` writes, and mock HTTP test harness, plus headless `observerdl-cli` smoke runner.
-2. **[[M2-Mega-Proxy-Pool]]** — Native [[Mega-Protocol]] public file/folder decryption, streaming AES-128-CTR offset math, HTTP `509` clean pause + Win32 local IP/route change auto-resume, and DPAPI-protected BYO HTTP/SOCKS5 proxy pool.
+2. **[[M2-Mega-Proxy-Pool]]** *(Completed)* — Native [[Mega-Protocol]] public file/folder decryption, streaming AES-128-CTR offset math & chunked CBC-MAC verification, HTTP `509` clean pause + Win32 local IP/route change auto-resume, DPAPI-protected BYO HTTP/SOCKS5 proxy pool, multi-part archive extractor (`.zip`, `.7z`, `.rar`) with zip-slip safety and `PasswordNeeded` handling, and CLI Mega/proxy/extract wiring.
 3. **[[M3-Lua-Resolvers-Media]]** — Locked-down `mlua` sandbox ([[Lua-Resolvers]]), Ed25519-signed GitHub Releases bundle loader, v1 hoster scripts ([[MediaFire]], [[Gofile]], [[Pixeldrain]], [[Google-Drive]], [[1Fichier]]), and on-demand checksum-verified `yt-dlp` + LGPL `ffmpeg`.
-4. **[[M4-Browser-Bridge-Extractor]]** — Unpacked MV3 browser extension + `crates/native-host` named-pipe bridge ([[Browser-Bridge]]) with ephemeral session cookies, plus archive auto-extraction (`.zip`, `.7z`, `.rar`) with zip-slip protection and inline password handling.
-5. **[[M5-Observer-OS-UI-Release]]** — [[Observer-OS-UI]] (`eframe`/`egui` + `wgpu` DX12/WARP), Observer OS theme & fonts, system tray + Windows toasts, `--screenshot` verification pipeline, Inno Setup installer, portable zip, `SHA256SUMS.txt`, and Winget manifest.
+4. **[[M4-Browser-Bridge-Extractor|M4: Observer OS UI]]** — [[Observer-OS-UI]] (`eframe`/`egui` + `wgpu` DX12/WARP), Observer OS theme & fonts, Grabber/Downloads/Completed/Resolvers/Settings views, collapsible detail drawer, system tray + Windows toasts, and `--screenshot` verification pipeline.
+5. **[[M5-Observer-OS-UI-Release|M5: Browser Bridge & Release]]** — Unpacked MV3 browser extension + `crates/native-host` named-pipe bridge ([[Browser-Bridge]]) with ephemeral session cookies, plus Inno Setup installer, portable zip, `SHA256SUMS.txt`, notices, and Winget manifest.
+
+## M2 Completion Criteria & Verified Commands
+
+- **Criteria met:**
+  - `observerdl-engine::proxy` & `observerdl-engine::netwatch`: validated HTTP/HTTPS/SOCKS5/SOCKS5h `ProxyPool` with DPAPI loading, `<redacted>` password masking, cooldown rotation, and Win32 IP Helper (`NotifyIpInterfaceChange` / `NotifyRouteChange2`) debounced change notifications.
+  - `observerdl-engine::mega`: public file/folder decryption, exact-offset `Ctr64BE<Aes128>` streaming decryption, progressive-chunk CBC-MAC (`meta_mac`) verification, `509` proxy rotation, and `PausedQuota` IP-change auto-resume.
+  - `observerdl-engine::archive`: `.zip`/`.7z`/`.rar` multi-volume detection and extraction with path traversal/symlink protection, Windows reserved-name/`\\?\` handling, and `PasswordNeeded` state transitions.
+  - `observerdl-cli`: Mega file/folder auto-routing, `proxies list | add | clear`, `extract <package_id> [--password] [--delete-archives]`, and `--auto-extract` / `--delete-archives` on `download`.
+- **Verified commands:**
+  - `cargo test --workspace --all-features`
+  - `cargo test --workspace`
+  - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
 
 ## M1 Completion Criteria & Verified Commands
 

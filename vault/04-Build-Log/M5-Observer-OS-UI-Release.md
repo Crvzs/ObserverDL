@@ -5,13 +5,12 @@ status: planned
 plan: "TBD"
 ---
 
-# M5: Observer OS UI & Windows Release Packaging
+# M5: Browser Bridge & Windows Release Packaging
 
-See [[v1-Milestones]] and [[Observer-OS-UI]].
+See [[v1-Milestones]] and [[Browser-Bridge]].
 
 ## Deliverables
 
-- `crates/app` (`eframe` / `egui` on `wgpu` DX12 + WARP fallback) with Observer OS tokens and Fraunces/Archivo/Departure Mono fonts.
-- Grabber, Downloads, Completed, Resolvers, Settings views, collapsible detail drawer, and paper footer strip.
-- Windows system tray, toast notifications, and deterministic `--screenshot` CLI contract.
+- Unpacked MV3 extension (`extension/`) with deterministic Chromium key and Firefox `gecko.id`.
+- `crates/native-host` (`stdio` <-> local Windows named pipe) with ephemeral in-memory cookies and `401`/`403` bypass tokens.
 - Per-user Inno Setup installer, portable zip, `SHA256SUMS.txt`, `THIRD_PARTY.md`/`NOTICE`/`SOURCE-OFFER.md`, and Winget manifest.

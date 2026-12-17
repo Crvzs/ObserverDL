@@ -82,7 +82,7 @@
       "y": 440,
       "width": 420,
       "height": 160,
-      "text": "### Core & SQLite WAL (`crates/core`)\n\n- Domain model & `TransferBackend` trait\n- SQLite WAL queue + flush checkpoints\n- DPAPI (`CryptProtectData`) secrets"
+      "text": "### Core & SQLite WAL (`crates/core`)\n\n- Domain model, branding & settings\n- SQLite WAL queue + flush checkpoints\n- DPAPI (`CryptProtectData`) secrets"
     },
     {
       "id": "b1b2c3d4e5f60007",
@@ -118,7 +118,7 @@
       "y": 460,
       "width": 400,
       "height": 200,
-      "text": "### Transfer Engine (`crates/engine`)\n\n- Dynamic segmented HTTP + work-stealing\n- Native Mega AES-128-CTR + `509` IP/proxy\n- Sparse `.part` writes & archive extractor"
+      "text": "### Transfer Engine (`crates/engine`)\n\n- `TransferBackend` trait & segmented HTTP\n- Native Mega AES-128-CTR + `509` IP/proxy\n- Sparse `.part` writes & archive extractor"
     },
     {
       "id": "b1b2c3d4e5f6000b",

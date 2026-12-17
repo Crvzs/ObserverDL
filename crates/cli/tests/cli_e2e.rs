@@ -215,3 +215,169 @@ async fn test_cli_error_exits_and_speed_limit() {
     let downloaded = std::fs::read(out_dir.path().join("throttled.bin")).unwrap();
     assert_eq!(Sha256::digest(&downloaded), Sha256::digest(&payload));
 }
+
+#[test]
+fn test_cli_proxies_masks_password_and_persists_dpapi() {
+    let bin = env!("CARGO_BIN_EXE_observerdl-cli");
+    let data_dir = tempdir().unwrap();
+    let data_arg = data_dir.path().to_str().unwrap();
+
+    let add_out = Command::new(bin)
+        .args([
+            "--data-dir",
+            data_arg,
+            "proxies",
+            "add",
+            "socks5://bob:my-secret-pw@127.0.0.1:1080",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add_out.status.success(),
+        "proxies add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let add_stdout = String::from_utf8_lossy(&add_out.stdout);
+    assert!(add_stdout.contains("<redacted>"));
+    assert!(!add_stdout.contains("my-secret-pw"));
+
+    // Invalid proxy URL with password must fail without leaking plaintext password to stdout or stderr.
+    let bad_add = Command::new(bin)
+        .args([
+            "--data-dir",
+            data_arg,
+            "proxies",
+            "add",
+            "ftp://bob:err-secret-pw@127.0.0.1:1080",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_add.status.success());
+    assert!(!String::from_utf8_lossy(&bad_add.stdout).contains("err-secret-pw"));
+    assert!(!String::from_utf8_lossy(&bad_add.stderr).contains("err-secret-pw"));
+
+    let settings_json = std::fs::read_to_string(data_dir.path().join("settings.json")).unwrap();
+    assert!(!settings_json.contains("my-secret-pw"));
+
+    let list_out = Command::new(bin)
+        .args(["--data-dir", data_arg, "proxies", "list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_stdout.contains("<redacted>"));
+    assert!(list_stdout.contains("127.0.0.1:1080"));
+    assert!(!list_stdout.contains("my-secret-pw"));
+
+    let clear_out = Command::new(bin)
+        .args(["--data-dir", data_arg, "proxies", "clear"])
+        .output()
+        .unwrap();
+    assert!(clear_out.status.success());
+
+    let empty_list = Command::new(bin)
+        .args(["--data-dir", data_arg, "proxies", "list"])
+        .output()
+        .unwrap();
+    assert!(empty_list.status.success());
+    let empty_stdout = String::from_utf8_lossy(&empty_list.stdout);
+    assert!(!empty_stdout.contains("<redacted>"));
+    assert!(!empty_stdout.contains("127.0.0.1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cli_download_zip_and_extract_with_password_e2e() {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{AesMode, ZipWriter};
+
+    let bin = env!("CARGO_BIN_EXE_observerdl-cli");
+    let plaintext = b"observerdl m2 encrypted zip payload";
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().with_aes_encryption(AesMode::Aes256, "secret");
+        zw.start_file("secret-note.txt", opts).unwrap();
+        zw.write_all(plaintext).unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_bytes = cursor.into_inner();
+
+    let server = MockHttpServer::start(MockServerConfig {
+        body: zip_bytes,
+        support_ranges: true,
+        ..Default::default()
+    })
+    .await;
+
+    let data_dir = tempdir().unwrap();
+    let out_dir = tempdir().unwrap();
+    let data_arg = data_dir.path().to_str().unwrap();
+    let out_arg = out_dir.path().to_str().unwrap();
+
+    let dl_out = Command::new(bin)
+        .args([
+            "--data-dir",
+            data_arg,
+            "download",
+            &server.url("/locked.zip"),
+            "--output-dir",
+            out_arg,
+            "--auto-extract",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dl_out.status.success(),
+        "download --auto-extract should exit 0 on PasswordNeeded, stderr={}",
+        String::from_utf8_lossy(&dl_out.stderr)
+    );
+    assert!(out_dir.path().join("locked.zip").exists());
+    assert!(!out_dir.path().join("locked").join("secret-note.txt").exists());
+
+    let status_out = Command::new(bin)
+        .args(["--data-dir", data_arg, "status"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    assert!(
+        status_text.contains("password_needed"),
+        "expected password_needed in status, got:\n{status_text}"
+    );
+
+    let extract_out = Command::new(bin)
+        .args([
+            "--data-dir",
+            data_arg,
+            "extract",
+            "1",
+            "--password",
+            "secret",
+            "--delete-archives",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        extract_out.status.success(),
+        "extract failed: {}",
+        String::from_utf8_lossy(&extract_out.stderr)
+    );
+
+    let extracted = std::fs::read(out_dir.path().join("locked").join("secret-note.txt")).unwrap();
+    assert_eq!(extracted, plaintext);
+    assert!(
+        !out_dir.path().join("locked.zip").exists(),
+        "locked.zip should be deleted when --delete-archives is set"
+    );
+
+    let final_status = Command::new(bin)
+        .args(["--data-dir", data_arg, "status"])
+        .output()
+        .unwrap();
+    assert!(final_status.status.success());
+    let final_status_text = String::from_utf8_lossy(&final_status.stdout);
+    assert!(final_status_text.contains("completed"));
+    assert!(!final_status_text.contains("password_needed"));
+}
