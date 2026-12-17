@@ -27,8 +27,8 @@ use crate::backend::{
 use crate::proxy::{ProxyLease, ProxyPool};
 
 use self::probe::{
-    apply_ephemeral_headers, probe_url, probe_url_classified, sanitize_leaf_candidate,
-    HostConnectionCaps, ProbeFailure, ProbeResult,
+    apply_ephemeral_headers, is_html_login_response, probe_url, probe_url_classified,
+    sanitize_leaf_candidate, HostConnectionCaps, ProbeFailure, ProbeResult,
 };
 use self::scheduler::SegmentScheduler;
 use self::writer::PartFileWriter;
@@ -282,18 +282,8 @@ impl HttpSegmentedBackend {
                     TransferError::Io(format!("failed to update download state: {err}"))
                 })?;
 
-            if probe.total_bytes == Some(0) {
-                writer.flush_all().map_err(|err| {
-                    TransferError::Io(format!("failed to flush empty .part file: {err}"))
-                })?;
-                drop(writer);
-                return self
-                    .finish_transfer(req, ctx, &part_path, &final_path, 0, existing_filename)
-                    .await;
-            }
-
             if probe.supports_ranges {
-                if let Some(total_bytes) = probe.total_bytes {
+                if let Some(total_bytes) = probe.total_bytes.filter(|n| *n > 0) {
                     let initial_segments = if can_resume {
                         Some(saved_segments.clone())
                     } else {
@@ -362,8 +352,18 @@ impl HttpSegmentedBackend {
                 }
             }
 
+            // When probing reported 0 bytes (e.g. dynamic image CDNs returning Content-Length: 0
+            // on HEAD/probe), still perform a real GET without forcing a 0-byte expectation.
+            let stream_probe = if probe.total_bytes == Some(0) {
+                ProbeResult {
+                    total_bytes: None,
+                    ..probe.clone()
+                }
+            } else {
+                probe.clone()
+            };
             let total_written = self
-                .run_single_stream(req, ctx, &probe, &writer)
+                .run_single_stream(req, ctx, &stream_probe, &writer)
                 .await?;
             writer.flush_all().map_err(|err| {
                 TransferError::Io(format!("failed to flush streamed .part file: {err}"))
@@ -685,10 +685,18 @@ impl HttpSegmentedBackend {
                 last_err = Some(TransferError::Network(format!("HTTP {status}")));
                 continue;
             }
+            if status == StatusCode::NO_CONTENT {
+                return Err(TransferError::Network(
+                    "server returned HTTP 204 No Content".to_string(),
+                ));
+            }
             if !status.is_success() {
                 return Err(TransferError::Network(format!(
                     "unexpected HTTP {status} during stream"
                 )));
+            }
+            if is_html_login_response(resp.headers(), resp.url().as_str()) {
+                return Err(TransferError::LoginPageDetected);
             }
             if let (Some(pool), Some(lease)) = (active_pool, active_lease.as_ref()) {
                 pool.report_success(lease.id());

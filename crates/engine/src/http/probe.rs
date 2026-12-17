@@ -3,18 +3,22 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use observerdl_core::branding::DEFAULT_USER_AGENT;
 use observerdl_core::model::EphemeralRequestHeaders;
 use observerdl_core::sanitize::sanitize_filename;
 use percent_encoding::percent_decode_str;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG,
-    LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
+    ACCEPT, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    COOKIE, ETAG, LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
 };
 use reqwest::{RequestBuilder, Response, StatusCode};
 use url::Url;
 
 use crate::backend::TransferError;
+
+/// Browser-compatible `User-Agent` used for general HTTP/HTTPS transfers when no
+/// per-request `User-Agent` is supplied, avoiding naive WAF/CDN `403` rejections.
+const HTTP_DOWNLOAD_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 /// Metadata discovered from probing an HTTP/HTTPS resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,7 +96,7 @@ impl HostConnectionCaps {
     }
 }
 
-/// Applies default `User-Agent` and optional ephemeral headers without persisting or logging them.
+/// Applies default `User-Agent`, `Accept`, and optional ephemeral headers without persisting or logging them.
 pub(crate) fn apply_ephemeral_headers(
     mut req: RequestBuilder,
     ephemeral_headers: Option<&EphemeralRequestHeaders>,
@@ -100,8 +104,8 @@ pub(crate) fn apply_ephemeral_headers(
     let ua = ephemeral_headers
         .and_then(|h| h.user_agent.as_deref())
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_USER_AGENT);
-    req = req.header(USER_AGENT, ua);
+        .unwrap_or(HTTP_DOWNLOAD_USER_AGENT);
+    req = req.header(USER_AGENT, ua).header(ACCEPT, "*/*");
 
     if let Some(headers) = ephemeral_headers {
         if let Some(referer) = headers.referer.as_deref().filter(|s| !s.is_empty()) {
@@ -150,10 +154,7 @@ pub(crate) async fn probe_url_classified(
         })?;
 
     let head_status = head_resp.status();
-    if matches!(
-        head_status,
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-    ) {
+    if head_status == StatusCode::UNAUTHORIZED {
         return Err(ProbeFailure::Fatal(TransferError::AuthRequired {
             status: head_status.as_u16(),
         }));
@@ -162,14 +163,32 @@ pub(crate) async fn probe_url_classified(
         return Err(ProbeFailure::RetryableProxy(TransferError::QuotaExceeded));
     }
 
+    let head_content_length = head_resp
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    // Fall back from HEAD to GET Range: bytes=0-0 when HEAD is disallowed/forbidden
+    // (common on S3/R2/CDN pre-signed GET URLs), or when HEAD omits/zeros Content-Length
+    // (common on dynamic image CDNs) or omits Accept-Ranges.
     let need_range_fallback = matches!(
         head_status,
-        StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        StatusCode::BAD_REQUEST
+            | StatusCode::FORBIDDEN
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED
     ) || (head_status.is_success()
-        && (head_resp.headers().get(CONTENT_LENGTH).is_none()
+        && (head_content_length.is_none()
+            || head_content_length == Some(0)
             || head_resp.headers().get(ACCEPT_RANGES).is_none()));
 
     if !need_range_fallback {
+        if head_status == StatusCode::NO_CONTENT {
+            return Err(ProbeFailure::Fatal(TransferError::Network(
+                "HEAD probe returned HTTP 204 No Content".to_string(),
+            )));
+        }
         if !head_status.is_success() {
             let err = TransferError::Network(format!("HEAD probe returned HTTP {head_status}"));
             return Err(if head_status.is_server_error() {
@@ -178,7 +197,7 @@ pub(crate) async fn probe_url_classified(
                 ProbeFailure::Fatal(err)
             });
         }
-        if is_html_login_response(head_resp.headers(), url) {
+        if is_html_login_response(head_resp.headers(), head_resp.url().as_str()) {
             return Err(ProbeFailure::Fatal(TransferError::LoginPageDetected));
         }
         return Ok(extract_probe_result(&head_resp, url, false));
@@ -209,6 +228,11 @@ pub(crate) async fn probe_url_classified(
     if get_status.as_u16() == 509 {
         return Err(ProbeFailure::RetryableProxy(TransferError::QuotaExceeded));
     }
+    if get_status == StatusCode::NO_CONTENT {
+        return Err(ProbeFailure::Fatal(TransferError::Network(
+            "GET probe returned HTTP 204 No Content".to_string(),
+        )));
+    }
 
     if get_status != StatusCode::PARTIAL_CONTENT
         && get_status != StatusCode::RANGE_NOT_SATISFIABLE
@@ -222,7 +246,8 @@ pub(crate) async fn probe_url_classified(
         });
     }
 
-    if get_status.is_success() && is_html_login_response(get_resp.headers(), url) {
+    if get_status.is_success() && is_html_login_response(get_resp.headers(), get_resp.url().as_str())
+    {
         drop(get_resp);
         return Err(ProbeFailure::Fatal(TransferError::LoginPageDetected));
     }
@@ -320,13 +345,15 @@ fn extract_probe_parts(
         accept_ranges_bytes
     };
 
-    let filename = headers
+    let from_disposition = headers
         .get(CONTENT_DISPOSITION)
         .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_disposition_filename)
+        .and_then(parse_content_disposition_filename);
+    let raw_filename = from_disposition
         .or_else(|| filename_from_url(final_url))
         .or_else(|| filename_from_url(original_url))
         .unwrap_or_else(|| "download".to_string());
+    let filename = append_extension_from_content_type(raw_filename, headers);
 
     ProbeResult {
         filename,
@@ -334,6 +361,70 @@ fn extract_probe_parts(
         supports_ranges,
         etag,
         last_modified,
+    }
+}
+
+/// Appends a file extension inferred from `Content-Type` when `filename` lacks one
+/// (e.g. CDN image URLs like `/photo-17012345?auto=format` returning `image/jpeg`).
+fn append_extension_from_content_type(
+    filename: String,
+    headers: &reqwest::header::HeaderMap,
+) -> String {
+    if has_plausible_extension(&filename) {
+        return filename;
+    }
+    let Some(ext) = content_type_extension(headers) else {
+        return filename;
+    };
+    let stem = filename.trim_end_matches('.');
+    let stem = if stem.is_empty() { "download" } else { stem };
+    sanitize_filename(&format!("{stem}.{ext}"))
+}
+
+fn has_plausible_extension(filename: &str) -> bool {
+    let Some((stem, ext)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || ext.is_empty() || ext.len() > 6 {
+        return false;
+    }
+    ext.bytes().all(|b| b.is_ascii_alphanumeric()) && ext.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+fn content_type_extension(headers: &reqwest::header::HeaderMap) -> Option<&'static str> {
+    let mime = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())?;
+    match mime.as_str() {
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/avif" => Some("avif"),
+        "image/svg+xml" => Some("svg"),
+        "image/bmp" => Some("bmp"),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some("ico"),
+        "image/tiff" => Some("tiff"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/x-matroska" => Some("mkv"),
+        "video/quicktime" => Some("mov"),
+        "audio/mpeg" => Some("mp3"),
+        "audio/flac" => Some("flac"),
+        "audio/ogg" => Some("ogg"),
+        "audio/wav" | "audio/x-wav" => Some("wav"),
+        "audio/mp4" => Some("m4a"),
+        "application/zip" | "application/x-zip-compressed" => Some("zip"),
+        "application/x-7z-compressed" => Some("7z"),
+        "application/vnd.rar" | "application/x-rar-compressed" => Some("rar"),
+        "application/gzip" => Some("gz"),
+        "application/pdf" => Some("pdf"),
+        "application/x-msdownload" => Some("exe"),
+        "application/x-msi" => Some("msi"),
+        "text/plain" => Some("txt"),
+        "application/json" => Some("json"),
+        _ => None,
     }
 }
 
@@ -549,5 +640,39 @@ mod tests {
                 .as_deref(),
             Some("semi;colon.txt")
         );
+    }
+
+    #[test]
+    fn test_content_type_appends_missing_extension_without_overwriting_existing() {
+        let mut img_headers = reqwest::header::HeaderMap::new();
+        img_headers.insert(CONTENT_TYPE, "image/jpeg".parse().unwrap());
+        let probed = extract_probe_parts(
+            StatusCode::OK,
+            &img_headers,
+            "https://images.example.test/photo-170001?auto=format",
+            "https://images.example.test/photo-170001?auto=format",
+            false,
+        );
+        assert_eq!(probed.filename, "photo-170001.jpg");
+
+        let with_ext = extract_probe_parts(
+            StatusCode::OK,
+            &img_headers,
+            "https://images.example.test/wallpaper.png",
+            "https://images.example.test/wallpaper.png",
+            false,
+        );
+        assert_eq!(with_ext.filename, "wallpaper.png");
+
+        let mut zip_headers = reqwest::header::HeaderMap::new();
+        zip_headers.insert(CONTENT_TYPE, "application/zip".parse().unwrap());
+        let probed_zip = extract_probe_parts(
+            StatusCode::OK,
+            &zip_headers,
+            "https://cdn.example.test/download/98765",
+            "https://cdn.example.test/download/98765",
+            false,
+        );
+        assert_eq!(probed_zip.filename, "98765.zip");
     }
 }

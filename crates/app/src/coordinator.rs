@@ -43,10 +43,12 @@ use observerdl_engine::netwatch::NetworkChangeWatcher;
 use observerdl_engine::proxy::{ProxyEntry, ProxyPool};
 use observerdl_engine::throttle::SpeedLimiter;
 use observerdl_resolvers::{
-    compiled_public_key, parse_verifying_key, BundleUpdater, BundleUpdaterConfig, InstallOptions,
-    InstallReport, MediaToolManager, ResolverRegistry, SandboxConfig, SignedManifest, ToolKind,
-    UpdateOutcome, YtDlpBackend, YtDlpPreset, YtDlpProbeResult, DEFAULT_BUNDLE_BASE_URL,
+    compiled_public_key, BundleUpdater, BundleUpdaterConfig, InstallOptions, InstallReport,
+    MediaToolManager, ResolverRegistry, SandboxConfig, SignedManifest, ToolKind, UpdateOutcome,
+    YtDlpBackend, YtDlpPreset, YtDlpProbeResult, DEFAULT_BUNDLE_BASE_URL,
 };
+#[cfg(debug_assertions)]
+use observerdl_resolvers::parse_verifying_key;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -372,6 +374,13 @@ struct DownloadMeta {
     status_note: Option<String>,
     /// Resolver-provided headers held strictly in memory for this transfer.
     ephemeral_headers: Option<EphemeralRequestHeaders>,
+    /// True when the filename was explicitly chosen by a resolver/folder/browser
+    /// rather than derived as a placeholder from the URL path.
+    has_explicit_filename: bool,
+    /// Optional runtime backend override (e.g. HTML webpage auto-fallback to `yt-dlp`).
+    override_backend: Option<BackendKind>,
+    /// Prevents retrying HTML-to-`yt-dlp` fallback more than once per download.
+    tried_ytdlp_fallback: bool,
 }
 
 #[derive(Clone)]
@@ -416,6 +425,7 @@ struct Coordinator {
     browser_host_status: RegistrationStatus,
     browser_host_note: Option<String>,
     bridge_task: Option<tokio::task::JoinHandle<()>>,
+    installing_tools: bool,
     log: Vec<LogEntry>,
     toasts: Vec<ToastMessage>,
     internal_tx: UnboundedSender<InternalEvent>,
@@ -522,6 +532,7 @@ impl Coordinator {
             browser_host_status,
             browser_host_note: None,
             bridge_task: None,
+            installing_tools: false,
             log: Vec::new(),
             toasts: Vec::new(),
             internal_tx,
@@ -1049,15 +1060,40 @@ impl Coordinator {
                                 false,
                             );
                         } else {
-                            self.log(
-                                LogLevel::Error,
-                                format!("Download failed for {filename}: login page returned instead of a file"),
-                            );
-                            self.toast(
-                                "Download failed",
-                                format!("{filename}: login page returned instead of a file"),
-                                true,
-                            );
+                            let can_fallback = self
+                                .download_meta
+                                .get(&download_id)
+                                .is_none_or(|m| !m.tried_ytdlp_fallback)
+                                && self.tools.resolve_yt_dlp().is_some();
+                            if can_fallback {
+                                if let Some(meta) = self.download_meta.get_mut(&download_id) {
+                                    meta.tried_ytdlp_fallback = true;
+                                    meta.override_backend = Some(BackendKind::YtDlp);
+                                    meta.source = SourceKind::Video;
+                                    meta.status_note = Some(
+                                        "Webpage detected — trying video extractor (yt-dlp)…"
+                                            .to_string(),
+                                    );
+                                }
+                                self.log(
+                                    LogLevel::Info,
+                                    format!(
+                                        "{filename} returned an HTML webpage; retrying with yt-dlp video extractor"
+                                    ),
+                                );
+                                self.start_download(download_id).await;
+                            } else {
+                                let hint = if self.tools.resolve_yt_dlp().is_none() {
+                                    "webpage returned instead of a direct file — if this is a video page, open Resolvers and click Install Media Tools"
+                                } else {
+                                    "webpage returned instead of a direct file"
+                                };
+                                self.log(
+                                    LogLevel::Error,
+                                    format!("Download failed for {filename}: {hint}"),
+                                );
+                                self.toast("Download failed", format!("{filename}: {hint}"), true);
+                            }
                         }
                     }
                     Err(err) => {
@@ -1245,24 +1281,60 @@ impl Coordinator {
                     self.toast("Resolver update failed", err, true);
                 }
             },
-            InternalEvent::ToolsInstalled(result) => match result {
-                Ok(reports) => {
-                    let names = reports
-                        .iter()
-                        .map(|report| format!("{} {}", report.kind.label(), report.version))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    self.log(LogLevel::Info, format!("Installed media tools: {names}"));
-                    self.toast("Media tools installed", names, false);
+            InternalEvent::ToolsInstalled(result) => {
+                self.installing_tools = false;
+                match result {
+                    Ok(reports) => {
+                        let names = reports
+                            .iter()
+                            .map(|report| format!("{} {}", report.kind.label(), report.version))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.log(LogLevel::Info, format!("Installed media tools: {names}"));
+                        self.toast("Media tools installed", names, false);
+
+                        // Probe any staged Grabber video links now that yt-dlp is available.
+                        if let Some(tool) = self.tools.resolve_yt_dlp() {
+                            let ffmpeg_dir = self
+                                .tools
+                                .resolve_ffmpeg()
+                                .and_then(|ff| ff.path.parent().map(Path::to_path_buf));
+                            let grabbed = self.db.list_downloads().unwrap_or_default();
+                            for rec in grabbed {
+                                if rec.state == DownloadState::Grabbed
+                                    && rec.backend == BackendKind::YtDlp
+                                {
+                                    let backend = build_ytdlp_backend(
+                                        &tool.path,
+                                        YtDlpPreset::Best,
+                                        ffmpeg_dir.clone(),
+                                    );
+                                    let tx = self.internal_tx.clone();
+                                    let url = rec.url.clone();
+                                    let dl_id = rec.id;
+                                    tokio::spawn(async move {
+                                        let result = backend
+                                            .probe_formats(&url)
+                                            .await
+                                            .map_err(|err| err.to_string());
+                                        let _ = tx.send(InternalEvent::VideoProbed {
+                                            download_id: dl_id,
+                                            result,
+                                        });
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.log(
+                            LogLevel::Error,
+                            format!("Media tools install failed: {err}"),
+                        );
+                        self.toast("Media tools install failed", err, true);
+                    }
                 }
-                Err(err) => {
-                    self.log(
-                        LogLevel::Error,
-                        format!("Media tools install failed: {err}"),
-                    );
-                    self.toast("Media tools install failed", err, true);
-                }
-            },
+            }
         }
     }
 
@@ -1344,6 +1416,10 @@ impl Coordinator {
         cookie: Option<String>,
         reply: oneshot::Sender<BridgeResponse>,
     ) {
+        let has_explicit_filename = filename
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|name| !name.is_empty());
         let requested_name = filename
             .as_deref()
             .map(sanitize_filename)
@@ -1422,6 +1498,9 @@ impl Coordinator {
                 available_presets: Vec::new(),
                 status_note: None,
                 ephemeral_headers,
+                has_explicit_filename,
+                override_backend: None,
+                tried_ytdlp_fallback: false,
             },
         );
         self.pending_catches.insert(
@@ -1705,13 +1784,42 @@ impl Coordinator {
                 });
             }
             UiCommand::InstallMediaTools => {
-                let Some(key) = self.signing_key else {
-                    let note =
-                        "Signing key not provisioned in this build; media tools cannot be verified";
-                    self.log(LogLevel::Warn, note);
-                    self.toast("Media tools unavailable", note, true);
+                if self.installing_tools {
+                    self.toast(
+                        "Media tools installing",
+                        "Download and SHA-256 verification already in progress…",
+                        false,
+                    );
                     return;
-                };
+                }
+                self.installing_tools = true;
+                let has_ytdlp = self.tools.resolve_yt_dlp().is_some();
+                let has_ffmpeg = self.tools.resolve_ffmpeg().is_some();
+                let mut kinds = Vec::new();
+                if !has_ytdlp {
+                    kinds.push(ToolKind::YtDlp);
+                }
+                if !has_ffmpeg {
+                    kinds.push(ToolKind::Ffmpeg);
+                }
+                if kinds.is_empty() {
+                    // Both tools are already available; refresh managed yt-dlp (and ffmpeg if managed).
+                    kinds.push(ToolKind::YtDlp);
+                    if self
+                        .tools
+                        .resolve_ffmpeg()
+                        .is_some_and(|t| t.origin == observerdl_resolvers::ToolOrigin::ToolsDir)
+                    {
+                        kinds.push(ToolKind::Ffmpeg);
+                    }
+                }
+                let kind_names = kinds
+                    .iter()
+                    .map(|k| k.label())
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+
+                let key = self.signing_key;
                 let base_url = self.config.resolver_base_url.clone();
                 let allow_loopback_http = self.config.allow_loopback_http;
                 let rewrites = self.config.tool_url_rewrites.clone();
@@ -1719,7 +1827,12 @@ impl Coordinator {
                 let tx = self.internal_tx.clone();
                 self.log(
                     LogLevel::Info,
-                    "Downloading checksum-verified yt-dlp and LGPL ffmpeg…",
+                    format!("Downloading SHA-256 verified media tools ({kind_names})…"),
+                );
+                self.toast(
+                    "Installing media tools…",
+                    format!("Downloading & verifying {kind_names}"),
+                    false,
                 );
                 tokio::spawn(async move {
                     let result = install_media_tools(
@@ -1728,6 +1841,7 @@ impl Coordinator {
                         allow_loopback_http,
                         &rewrites,
                         &tools_dir,
+                        &kinds,
                     )
                     .await;
                     let _ = tx.send(InternalEvent::ToolsInstalled(result));
@@ -1972,6 +2086,11 @@ impl Coordinator {
                             },
                             status_note: item.status_note,
                             ephemeral_headers: item.ephemeral_headers,
+                            has_explicit_filename: package.source != SourceKind::Direct
+                                || item.filename.contains('/')
+                                || item.filename.contains('\\'),
+                            override_backend: None,
+                            tried_ytdlp_fallback: false,
                         },
                     );
                 }
@@ -2013,9 +2132,14 @@ impl Coordinator {
             .or_insert_with(|| default_download_meta(&record))
             .clone();
 
-        let (dest_dir, filename) = if record.backend == BackendKind::YtDlp {
+        let effective_backend = meta.override_backend.unwrap_or(record.backend);
+        let (dest_dir, filename) = if effective_backend == BackendKind::YtDlp {
             // Let yt-dlp name media files via `%(title)s [%(id)s].%(ext)s` and persist
             // the finalized filename back into SQLite upon completion.
+            (pkg.dest_dir.clone(), None)
+        } else if effective_backend == BackendKind::HttpSegmented && !meta.has_explicit_filename {
+            // Let HTTP probing honor Content-Disposition, final redirect path, and Content-Type
+            // extensions instead of pinning the initial URL stub.
             (pkg.dest_dir.clone(), None)
         } else {
             let safe_full = match resolve_safe_child_path(&pkg.dest_dir, &record.filename) {
@@ -2058,7 +2182,7 @@ impl Coordinator {
             return;
         }
 
-        let backend: Arc<dyn TransferBackend> = match record.backend {
+        let backend: Arc<dyn TransferBackend> = match effective_backend {
             BackendKind::HttpSegmented => self.http.clone(),
             BackendKind::Mega => self.mega.clone(),
             BackendKind::YtDlp => match self.tools.resolve_yt_dlp() {
@@ -2470,6 +2594,11 @@ fn default_download_meta(record: &DownloadRecord) -> DownloadMeta {
         },
         status_note: None,
         ephemeral_headers: None,
+        has_explicit_filename: source != SourceKind::Direct
+            || record.filename.contains('/')
+            || record.filename.contains('\\'),
+        override_backend: None,
+        tried_ytdlp_fallback: false,
     }
 }
 
@@ -2540,31 +2669,50 @@ fn write_export(path: &Path, content: &str) -> anyhow::Result<()> {
 
 async fn install_media_tools(
     base_url: String,
-    key: VerifyingKey,
+    key: Option<VerifyingKey>,
     allow_loopback_http: bool,
     rewrites: &BTreeMap<String, String>,
     tools_dir: &Path,
+    kinds: &[ToolKind],
 ) -> Result<Vec<InstallReport>, String> {
-    let config = BundleUpdaterConfig {
-        base_url,
-        public_key: key,
-        allow_loopback_http,
-    };
-    let updater = BundleUpdater::new(config).map_err(|err| err.to_string())?;
-    let verified = updater
-        .fetch_verified_manifest()
-        .await
-        .map_err(|err| err.to_string())?;
-    let manifest = rewrite_manifest_tool_urls(verified.manifest, rewrites);
     let manager = MediaToolManager::new(tools_dir);
     let options = InstallOptions {
         allow_loopback_http,
         ..InstallOptions::default()
     };
+
+    if let Some(key) = key {
+        let config = BundleUpdaterConfig {
+            base_url,
+            public_key: key,
+            allow_loopback_http,
+        };
+        let updater = BundleUpdater::new(config).map_err(|err| err.to_string())?;
+        match updater.fetch_verified_manifest().await {
+            Ok(verified) => {
+                let manifest = rewrite_manifest_tool_urls(verified.manifest, rewrites);
+                let mut reports = Vec::new();
+                for &kind in kinds {
+                    let report = manager
+                        .install_from_manifest(&manifest, kind, options.clone())
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    reports.push(report);
+                }
+                return Ok(reports);
+            }
+            // Only fall back to official upstream releases when a signed ObserverDL bundle
+            // has not been published yet (HTTP 404) in production; never bypass bad signatures.
+            Err(observerdl_resolvers::BundleError::Http { status: 404, .. })
+                if !allow_loopback_http => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+
     let mut reports = Vec::new();
-    for kind in [ToolKind::YtDlp, ToolKind::Ffmpeg] {
+    for &kind in kinds {
         let report = manager
-            .install_from_manifest(&manifest, kind, options.clone())
+            .install_official_upstream(kind, options.clone())
             .await
             .map_err(|err| err.to_string())?;
         reports.push(report);

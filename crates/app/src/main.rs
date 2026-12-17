@@ -1,4 +1,5 @@
 //! ObserverDL Observer OS desktop application binary.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

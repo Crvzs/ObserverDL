@@ -22,8 +22,8 @@ use crate::snapshot::{
     LogEntry, LogLevel, PackageView, SourceKind, UiSnapshot, View,
 };
 use crate::theme::{
-    self, alpha, bone, ButtonKind, BLOOD, BONE_100, BONE_300, BONE_500, INK_800, INK_850, INK_900,
-    INK_950, PAPER, SODIUM, VERDIGRIS, YELLOW,
+    self, alpha, bone, ButtonKind, BLOOD, BONE_100, BONE_300, BONE_500, INK_700, INK_800, INK_850,
+    INK_900, INK_950, SODIUM, VERDIGRIS, YELLOW,
 };
 use crate::tray::{self, TrayAction};
 use crate::urls::{extract_http_urls, ClipboardFilter};
@@ -306,24 +306,26 @@ impl ObserverApp {
         let mut toggle_drawer = false;
 
         egui::TopBottomPanel::bottom("observer-footer")
-            .exact_height(28.0)
+            .exact_height(34.0)
             .frame(
                 egui::Frame::new()
-                    .fill(PAPER)
-                    .inner_margin(egui::Margin::symmetric(14, 4)),
+                    .fill(INK_900)
+                    .stroke(Stroke::new(1.0_f32, bone(30)))
+                    .inner_margin(egui::Margin::symmetric(14, 5)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let text = |s: &str| RichText::new(s).font(theme::mono(8.5)).color(INK_900);
+                    let text = |s: &str| RichText::new(s).font(theme::mono(8.5)).color(BONE_300);
+                    let sep = || RichText::new("|").font(theme::mono(8.5)).color(BONE_500);
                     ui.label(
                         RichText::new("●")
                             .font(theme::mono(8.0))
                             .color(engine_color),
                     );
                     ui.label(text(&format!("ENGINE {}", engine.label())));
-                    ui.label(text("|"));
+                    ui.label(sep());
                     ui.label(text(&format!("SPEED {speed}")));
-                    ui.label(text("|"));
+                    ui.label(sep());
                     if proxy_active {
                         ui.label(text(&format!(
                             "PROXY POOL {}/{} HEALTHY",
@@ -336,7 +338,7 @@ impl ObserverApp {
                     } else {
                         ui.label(text("PROXY POOL OFF"));
                     }
-                    ui.label(text("|"));
+                    ui.label(sep());
                     ui.label(text(&format!("BUNDLE {bundle}")));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if footer_button(
@@ -346,10 +348,11 @@ impl ObserverApp {
                             } else {
                                 "DRAWER"
                             },
+                            self.drawer_open,
                         ) {
                             toggle_drawer = true;
                         }
-                        ui.label(text("|"));
+                        ui.label(sep());
                         if footer_button(
                             ui,
                             if clipboard_on {
@@ -357,6 +360,7 @@ impl ObserverApp {
                             } else {
                                 "CLIPBOARD WATCH OFF"
                             },
+                            clipboard_on,
                         ) {
                             toggle_clipboard = true;
                         }
@@ -620,6 +624,7 @@ impl ObserverApp {
                     self.draw_grabber_package(ui, &package);
                     ui.add_space(12.0);
                 }
+                ui.add_space(20.0);
             });
     }
 
@@ -899,6 +904,7 @@ impl ObserverApp {
                     self.draw_download_package(ui, &package);
                     ui.add_space(12.0);
                 }
+                ui.add_space(20.0);
             });
     }
 
@@ -1210,6 +1216,7 @@ impl ObserverApp {
                     });
                     ui.add_space(12.0);
                 }
+                ui.add_space(20.0);
             });
     }
 
@@ -1345,33 +1352,63 @@ impl ObserverApp {
                 );
                 ui.add_space(4.0);
                 theme::card_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            tool_row(ui, "yt-dlp", &tools.yt_dlp.summary(), tools.yt_dlp.available);
-                            tool_row(
-                                ui,
-                                "ffmpeg (LGPL)",
-                                &tools.ffmpeg.summary(),
-                                tools.ffmpeg.available,
+                            ui.label(
+                                RichText::new("VIDEO & AUDIO EXTRACTOR BINARIES")
+                                    .font(theme::mono(9.0))
+                                    .color(BONE_100),
+                            );
+                            let status_label = if tools.yt_dlp.available && tools.ffmpeg.available {
+                                "yt-dlp and ffmpeg ready"
+                            } else if tools.yt_dlp.available {
+                                "yt-dlp ready · ffmpeg optional for stream merging"
+                            } else {
+                                "Click Install Media Tools to download yt-dlp and LGPL ffmpeg"
+                            };
+                            ui.label(
+                                RichText::new(status_label)
+                                    .font(theme::ui_font(11.0))
+                                    .color(if tools.yt_dlp.available {
+                                        VERDIGRIS
+                                    } else {
+                                        BONE_500
+                                    }),
                             );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::button(ui, "Install Media Tools", ButtonKind::Primary, true)
-                                .clicked()
-                            {
+                            let btn_label = if tools.yt_dlp.available && tools.ffmpeg.available {
+                                "Update Media Tools"
+                            } else {
+                                "Install Media Tools"
+                            };
+                            if theme::button(ui, btn_label, ButtonKind::Primary, true).clicked() {
                                 self.dispatch(UiCommand::InstallMediaTools);
                             }
                         });
                     });
+                    ui.add_space(8.0);
+                    theme::hairline(ui);
+                    ui.add_space(8.0);
+                    tool_row(ui, "yt-dlp", &tools.yt_dlp.summary(), tools.yt_dlp.available);
                     ui.add_space(4.0);
+                    tool_row(
+                        ui,
+                        "ffmpeg (LGPL)",
+                        &tools.ffmpeg.summary(),
+                        tools.ffmpeg.available,
+                    );
+                    ui.add_space(8.0);
                     ui.label(
                         RichText::new(
-                            "yt-dlp is fetched from its pinned release and ffmpeg from an LGPL build; both are SHA-256 verified before install.",
+                            "yt-dlp is fetched from its official GitHub release and ffmpeg from an LGPL build; both are SHA-256 verified before install.",
                         )
                         .font(theme::ui_font(10.5))
                         .color(BONE_500),
                     );
                 });
+                ui.add_space(24.0);
             });
     }
 
@@ -1733,6 +1770,7 @@ impl ObserverApp {
                             .color(BONE_500),
                     );
                 });
+                ui.add_space(28.0);
             });
 
         if pick_dir {
@@ -2130,14 +2168,33 @@ impl eframe::App for ObserverApp {
 // Widgets & helpers
 // ---------------------------------------------------------------------------
 
-fn footer_button(ui: &mut Ui, label: &str) -> bool {
-    ui.add(
-        egui::Button::new(RichText::new(label).font(theme::mono(8.5)).color(INK_900))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, INK_900))
-            .corner_radius(CornerRadius::same(0)),
-    )
-    .clicked()
+fn footer_button(ui: &mut Ui, label: &str, active: bool) -> bool {
+    let font = theme::mono(8.5);
+    let measure = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font.clone(), BONE_300));
+    let size = Vec2::new(measure.size().x + 16.0, 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered();
+    let (fill, border, fg) = if active {
+        (INK_800, SODIUM, SODIUM)
+    } else if hovered {
+        (INK_700, SODIUM, SODIUM)
+    } else {
+        (INK_850, bone(40), BONE_300)
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(0),
+        fill,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, fg));
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, fg);
+    theme::focus_ring(ui, rect, response.has_focus());
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 fn nav_row(ui: &mut Ui, number: &str, title: &str, count: usize, selected: bool) -> egui::Response {
@@ -2292,11 +2349,16 @@ fn tool_row(ui: &mut Ui, name: &str, summary: &str, available: bool) {
                 .font(theme::mono(9.5))
                 .color(if available { VERDIGRIS } else { BONE_500 }),
         );
-        ui.label(
-            RichText::new(summary)
-                .font(theme::mono(8.5))
-                .color(BONE_300),
-        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let label = ui.label(
+                RichText::new(theme::elide(summary, 74))
+                    .font(theme::mono(8.5))
+                    .color(if available { BONE_300 } else { BONE_500 }),
+            );
+            if summary.chars().count() > 74 {
+                label.on_hover_text(summary);
+            }
+        });
     });
 }
 

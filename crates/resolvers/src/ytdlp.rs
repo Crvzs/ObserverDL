@@ -96,12 +96,34 @@ const VIDEO_DOMAINS: &[&str] = &[
     "x.com",
     "tiktok.com",
     "reddit.com",
+    "v.redd.it",
     "soundcloud.com",
     "bilibili.com",
     "dailymotion.com",
     "facebook.com",
+    "fb.watch",
     "instagram.com",
+    "threads.net",
     "streamable.com",
+    "kick.com",
+    "rumble.com",
+    "odysee.com",
+    "bandcamp.com",
+    "mixcloud.com",
+    "bsky.app",
+    "medal.tv",
+    "loom.com",
+    "ted.com",
+    "nicovideo.jp",
+    "vk.com",
+    "coub.com",
+    "redgifs.com",
+];
+
+/// File extensions that always represent direct static files rather than video web pages.
+const DIRECT_STATIC_EXTENSIONS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp", ".svg", ".ico", ".zip", ".7z",
+    ".rar", ".gz", ".tar", ".pdf",
 ];
 
 /// Returns `true` when the URL host is a recognized video/audio platform.
@@ -110,6 +132,13 @@ pub fn is_video_url(url: &str) -> bool {
         return false;
     };
     if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let path_lower = parsed.path().to_ascii_lowercase();
+    if DIRECT_STATIC_EXTENSIONS
+        .iter()
+        .any(|ext| path_lower.ends_with(ext))
+    {
         return false;
     }
     let Some(host) = parsed.host_str() else {
@@ -178,6 +207,12 @@ impl YtDlpBackend {
         cmd.args(&self.presets);
         cmd.stdin(Stdio::null());
         cmd.kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            // Prevent console windows from flashing when spawning yt-dlp.exe from the GUI.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         cmd
     }
 
@@ -318,7 +353,9 @@ impl YtDlpBackend {
 
         let output_template = output_template(&req.dest_dir, req.filename.as_deref());
         let mut cmd = self.base_command();
-        cmd.arg("--newline")
+        cmd.arg("--no-simulate")
+            .arg("--progress")
+            .arg("--newline")
             .arg("--no-warnings")
             .arg("--ignore-config")
             .arg("--no-playlist")

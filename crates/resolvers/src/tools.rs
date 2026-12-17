@@ -18,6 +18,19 @@ use crate::manifest::{
 };
 
 const MAX_REDIRECTS: usize = 5;
+const MAX_CHECKSUM_FILE_BYTES: usize = 1024 * 1024;
+
+/// Official upstream release checksums URL for `yt-dlp.exe`.
+pub const OFFICIAL_YTDLP_CHECKSUMS_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
+
+/// Official upstream release checksums URL for LGPL-only BtbN `ffmpeg`.
+pub const OFFICIAL_FFMPEG_LGPL_CHECKSUMS_URL: &str =
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256";
+
+const OFFICIAL_FFMPEG_LGPL_ASSET: &str = "ffmpeg-master-latest-win64-lgpl.zip";
+const OFFICIAL_FFMPEG_LGPL_URL: &str =
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip";
 
 static TOOL_STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -314,6 +327,133 @@ impl MediaToolManager {
             downloaded_bytes,
         })
     }
+
+    /// Downloads, SHA-256 verifies against the upstream release's published checksum file,
+    /// and atomically installs a media tool directly from its official GitHub release.
+    ///
+    /// Used when no signed ObserverDL release bundle key is provisioned (dev/local builds)
+    /// or before a signed ObserverDL bundle release is published.
+    pub async fn install_official_upstream(
+        &self,
+        kind: ToolKind,
+        options: InstallOptions,
+    ) -> Result<InstallReport, ToolError> {
+        let policy = ManifestPolicy {
+            allow_loopback_http: options.allow_loopback_http,
+        };
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(600))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(branding::DEFAULT_USER_AGENT)
+            .build()
+            .map_err(|err| ToolError::Network(err.to_string()))?;
+
+        let (entry, manifest_key) = match kind {
+            ToolKind::YtDlp => {
+                let (checksum_bytes, hops) = fetch_bounded_with_hops(
+                    &client,
+                    OFFICIAL_YTDLP_CHECKSUMS_URL,
+                    policy,
+                    MAX_CHECKSUM_FILE_BYTES,
+                )
+                .await?;
+                let checksum_text = String::from_utf8_lossy(&checksum_bytes);
+                let sha256 = parse_checksum_file(&checksum_text, "yt-dlp.exe").ok_or_else(|| {
+                    ToolError::InvalidEntry(
+                        "official yt-dlp SHA2-256SUMS did not contain a valid sha256 for yt-dlp.exe"
+                            .to_string(),
+                    )
+                })?;
+                let (version, url) = resolve_ytdlp_release_target(&hops);
+                (
+                    ToolEntry {
+                        version,
+                        url,
+                        sha256,
+                        license: "Unlicense".to_string(),
+                    },
+                    ToolKind::YtDlp,
+                )
+            }
+            ToolKind::Ffmpeg => {
+                let (checksum_bytes, _hops) = fetch_bounded_with_hops(
+                    &client,
+                    OFFICIAL_FFMPEG_LGPL_CHECKSUMS_URL,
+                    policy,
+                    MAX_CHECKSUM_FILE_BYTES,
+                )
+                .await?;
+                let checksum_text = String::from_utf8_lossy(&checksum_bytes);
+                let sha256 = parse_checksum_file(&checksum_text, OFFICIAL_FFMPEG_LGPL_ASSET)
+                    .ok_or_else(|| {
+                        ToolError::InvalidEntry(format!(
+                            "official BtbN checksums.sha256 did not contain a valid sha256 for {OFFICIAL_FFMPEG_LGPL_ASSET}"
+                        ))
+                    })?;
+                (
+                    ToolEntry {
+                        version: "latest-lgpl".to_string(),
+                        url: OFFICIAL_FFMPEG_LGPL_URL.to_string(),
+                        sha256,
+                        license: "LGPL-3.0-or-later".to_string(),
+                    },
+                    ToolKind::Ffmpeg,
+                )
+            }
+        };
+
+        let manifest = SignedManifest {
+            bundle_version: "0.0.0".to_string(),
+            scripts: Vec::new(),
+            yt_dlp: (manifest_key == ToolKind::YtDlp).then(|| entry.clone()),
+            ffmpeg_lgpl: (manifest_key == ToolKind::Ffmpeg).then_some(entry),
+        };
+        self.install_from_manifest(&manifest, kind, options).await
+    }
+}
+
+/// Parses a standard `sha256sum` file (`<hex>  <filename>` or `<hex> *<filename>`)
+/// and returns the validated 64-character lowercase SHA-256 hex digest for `target_filename`.
+pub fn parse_checksum_file(text: &str, target_filename: &str) -> Option<String> {
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?.trim();
+        let file = parts.next()?.trim().trim_start_matches('*');
+        let basename = file.rsplit(['/', '\\']).next().unwrap_or(file);
+        if !basename.eq_ignore_ascii_case(target_filename) {
+            continue;
+        }
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if hash.eq_ignore_ascii_case(EMPTY_SHA256_HEX) {
+            continue;
+        }
+        return Some(hash.to_ascii_lowercase());
+    }
+    None
+}
+
+fn resolve_ytdlp_release_target(hops: &[String]) -> (String, String) {
+    for url in hops {
+        if let Some(after) = url.split("/releases/download/").nth(1) {
+            if let Some(tag) = after.split('/').next().filter(|t| !t.is_empty()) {
+                return (
+                    tag.to_string(),
+                    format!("https://github.com/yt-dlp/yt-dlp/releases/download/{tag}/yt-dlp.exe"),
+                );
+            }
+        }
+    }
+    (
+        "latest".to_string(),
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe".to_string(),
+    )
 }
 
 fn find_binary_in_dir(dir: &Path, kind: ToolKind) -> Option<PathBuf> {
@@ -446,7 +586,18 @@ async fn fetch_bounded(
     policy: ManifestPolicy,
     cap: usize,
 ) -> Result<Vec<u8>, ToolError> {
+    let (bytes, _) = fetch_bounded_with_hops(client, url, policy, cap).await?;
+    Ok(bytes)
+}
+
+async fn fetch_bounded_with_hops(
+    client: &reqwest::Client,
+    url: &str,
+    policy: ManifestPolicy,
+    cap: usize,
+) -> Result<(Vec<u8>, Vec<String>), ToolError> {
     let mut current = url.to_string();
+    let mut hops = vec![current.clone()];
     for hop in 0..=MAX_REDIRECTS {
         validate_tool_url(&current, policy).map_err(ToolError::InvalidUrl)?;
         let response = client
@@ -472,6 +623,7 @@ async fn fetch_bounded(
                 .join(location)
                 .map_err(|err| ToolError::InvalidUrl(format!("invalid redirect: {err}")))?;
             current = next.to_string();
+            hops.push(current.clone());
             continue;
         }
         if !status.is_success() {
@@ -500,7 +652,48 @@ async fn fetch_bounded(
             }
             out.extend_from_slice(&chunk);
         }
-        return Ok(out);
+        return Ok((out, hops));
     }
     Err(ToolError::RedirectLimit { url: url.to_string() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_checksum_file_matches_standard_and_binary_marker_formats() {
+        let valid_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let text = format!(
+            "# comment\n\
+             {EMPTY_SHA256_HEX}  empty.bin\n\
+             {valid_hash}  yt-dlp.exe\n\
+             abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789 *./ffmpeg-master-latest-win64-lgpl.zip\n"
+        );
+        assert_eq!(
+            parse_checksum_file(&text, "yt-dlp.exe").as_deref(),
+            Some(valid_hash)
+        );
+        assert_eq!(
+            parse_checksum_file(&text, "ffmpeg-master-latest-win64-lgpl.zip").as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        );
+        assert_eq!(parse_checksum_file(&text, "empty.bin"), None);
+        assert_eq!(parse_checksum_file(&text, "missing.exe"), None);
+    }
+
+    #[test]
+    fn resolve_ytdlp_release_target_pins_redirected_tag() {
+        let hops = vec![
+            OFFICIAL_YTDLP_CHECKSUMS_URL.to_string(),
+            "https://github.com/yt-dlp/yt-dlp/releases/download/2026.03.01/SHA2-256SUMS".to_string(),
+            "https://objects.githubusercontent.com/some-blob".to_string(),
+        ];
+        let (ver, url) = resolve_ytdlp_release_target(&hops);
+        assert_eq!(ver, "2026.03.01");
+        assert_eq!(
+            url,
+            "https://github.com/yt-dlp/yt-dlp/releases/download/2026.03.01/yt-dlp.exe"
+        );
+    }
 }
