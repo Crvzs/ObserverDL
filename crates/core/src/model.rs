@@ -252,6 +252,34 @@ impl fmt::Debug for EphemeralRequestHeaders {
     }
 }
 
+impl EphemeralRequestHeaders {
+    /// Volatile best-effort wipe of every stored header string.
+    ///
+    /// Called automatically on drop so cloned transfer headers are cleared as
+    /// soon as a transfer completes, fails, or is cancelled.
+    pub fn wipe(&mut self) {
+        for slot in [&mut self.referer, &mut self.user_agent, &mut self.cookie] {
+            if let Some(value) = slot.as_mut() {
+                // SAFETY: `value` owns a valid mutable UTF-8 buffer; writing NUL
+                // bytes keeps it valid UTF-8 and matches the volatile zeroing used
+                // for archive passwords and DPAPI plaintext in `coordinator.rs`.
+                unsafe {
+                    for byte in value.as_bytes_mut() {
+                        std::ptr::write_volatile(byte, 0);
+                    }
+                }
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for EphemeralRequestHeaders {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

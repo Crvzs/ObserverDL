@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ObserverDL</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="top">
+      <img src="icons/icon32.png" alt="" width="24" height="24" />
+      <div class="brand">
+        <span class="name">ObserverDL</span>
+        <span class="kicker">BROWSER BRIDGE</span>
+      </div>
+    </header>
+
+    <section class="card">
+      <div class="row">
+        <span id="status-dot" class="dot unknown"></span>
+        <span id="status-text" class="status">Checking native host…</span>
+      </div>
+      <p class="hint">
+        Cookies are forwarded in memory for one download only and are never saved.
+      </p>
+    </section>
+
+    <section class="card">
+      <label class="toggle">
+        <input id="catch-toggle" type="checkbox" checked />
+        <span class="toggle-track"></span>
+        <span class="toggle-label">
+          <strong>Catch browser downloads</strong>
+          <small>Auto-start direct links in ObserverDL</small>
+        </span>
+      </label>
+    </section>
+
+    <section class="card">
+      <button id="send-tab" class="primary" type="button">
+        Send current tab to Grabber
+      </button>
+      <p id="action-feedback" class="feedback" aria-live="polite"></p>
+    </section>
+
+    <footer>
+      <span id="ext-id" class="mono"></span>
+    </footer>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

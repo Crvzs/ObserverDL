@@ -3385,6 +3385,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "observerdl-native-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "observerdl-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "url",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "observerdl-resolvers"
 version = "0.1.0"
 dependencies = [

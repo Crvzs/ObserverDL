@@ -113,8 +113,7 @@ pub fn poll_tray_actions() -> Vec<TrayAction> {
 /// Delivers a Windows toast notification. Headless/screenshot runs never call
 /// this because `CoordinatorConfig::enable_system_toasts` is false.
 pub fn show_toast(title: &str, body: &str) {
-    let aumid = format!("{}.{}", branding::APP_NAME, branding::APP_NAME);
-    let _ = tauri_winrt_notification::Toast::new(&aumid)
+    let _ = tauri_winrt_notification::Toast::new(branding::APP_USER_MODEL_ID)
         .title(title)
         .text1(body)
         .show();

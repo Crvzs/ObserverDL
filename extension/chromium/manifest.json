@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "ObserverDL Browser Bridge",
+  "short_name": "ObserverDL",
+  "version": "0.1.0",
+  "description": "Catch browser downloads into ObserverDL with ephemeral in-memory session cookies.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmEnNHVBxXvE669xqGKfYeTvR8zY3+DIP35DPpxyFpqw6Y0zFy+jhZq3NkYpk0A0WTFE8QoJyCty9EISJltxYk2gWDP9iU/xj3GvVY+quIBVBzAY7luiMSbLLF3O8v6x9kL8g7cac+Z3LB6jgqLpkkSr9rR/dZgBxWHl8NRFjhpF5UhkcHZUEq5M6NmteC97jHKLk7CzqRSZ/MaJgptPFpfTSOZtFDf59yKkSIIEZ5UdnXAcV8VqyV5qeg4vkDcNzicfq+cumgZ/svcfvJghNqMCia1gFuYKL+mhyGLDfWspeHj8L3VnUK0d59rz94cfCl05EV2we9MD5rOzmYi3hzQIDAQAB",
+  "permissions": [
+    "downloads",
+    "cookies",
+    "contextMenus",
+    "nativeMessaging",
+    "storage"
+  ],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "ObserverDL",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
