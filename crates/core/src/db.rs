@@ -308,6 +308,22 @@ impl Database {
         Ok(())
     }
 
+    /// Updates a package's display name.
+    pub fn update_package_name(&self, id: PackageId, name: &str) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        let affected = conn
+            .execute(
+                "UPDATE packages
+                 SET name = ?1, updated_at = ?2
+                 WHERE id = ?3",
+                params![name, now, id.0],
+            )
+            .context("failed to update package name")?;
+        anyhow::ensure!(affected > 0, "package {} not found", id.0);
+        Ok(())
+    }
+
     /// Deletes a package and (via `ON DELETE CASCADE`) all of its downloads and segments.
     ///
     /// Never touches downloaded files on disk.
@@ -794,6 +810,23 @@ mod tests {
             db.get_download(d_failed).unwrap().unwrap().state,
             DownloadState::Failed
         );
+    }
+
+    #[test]
+    fn test_update_package_name_updates_existing_package() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("state.db")).unwrap();
+        let pkg = db
+            .create_package(&NewPackage {
+                name: "original.zip".into(),
+                dest_dir: dir.path().join("downloads"),
+                auto_extract: false,
+            })
+            .unwrap();
+
+        db.update_package_name(pkg, "renamed.zip").unwrap();
+        assert_eq!(db.get_package(pkg).unwrap().unwrap().name, "renamed.zip");
+        assert!(db.update_package_name(PackageId(9999), "missing").is_err());
     }
 
     #[test]
