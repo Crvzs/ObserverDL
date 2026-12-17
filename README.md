@@ -4,6 +4,8 @@ A fast, local-first Windows download manager built in Rust.
 
 ObserverDL combines a multi-connection HTTP/2 download engine, native Mega file & folder decryption with optional SmartProxy rotation, sandboxed Lua hoster resolvers, on-demand `yt-dlp` + `ffmpeg` media downloads, archive auto-extraction, and a Manifest V3 browser companion — all wrapped in a crisp dark **Observer OS** desktop UI with zero telemetry and zero background network activity on startup.
 
+![ObserverDL active download with Observation Drawer segment map](docs/screenshots/drawer.png)
+
 ## Features
 
 - **High-speed segmented HTTP/2 engine** — adaptive connection splitting (with automatic step-down on host connection caps), resumable `.part` checkpoints in SQLite, speed limiting, and Windows long-path (`\\?\`) support.
@@ -14,6 +16,16 @@ ObserverDL combines a multi-connection HTTP/2 download engine, native Mega file 
 - **Category auto-sorting** — automatically routes downloads into configurable folders (`Compressed`, `Videos`, `Music`, `Photos`, `Programs`, `Documents`) by file type unless overridden per package with `CHOOSE FOLDER`.
 - **Archive auto-extraction** — extracts `.zip`, `.7z`, and `.rar` (including multi-part volumes) with zip-slip protection and in-memory-only password prompts for encrypted archives.
 - **Browser companion extension** — unpacked Manifest V3 extension for Chromium and Firefox communicating over a current-user-DACL Windows named pipe; catches downloads with ephemeral in-memory cookies (never written to disk or logs) and hands back auth-gated downloads cleanly.
+
+## Screenshots
+
+| Link Grabber & Selective Picking | Completed & Auto-Extraction |
+|---|---|
+| ![Link Grabber](docs/screenshots/grabber.png) | ![Completed](docs/screenshots/completed.png) |
+
+| Lua Resolvers & Media Tools | Settings & Category Folders |
+|---|---|
+| ![Resolvers](docs/screenshots/resolvers.png) | ![Settings](docs/screenshots/settings.png) |
 
 ## Privacy & Security
 
