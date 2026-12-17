@@ -166,8 +166,35 @@ pub struct DownloadView {
     pub badge: Badge,
     pub source: SourceKind,
     pub preset: YtDlpPreset,
+    /// Available `yt-dlp` quality presets probed for video items.
+    pub available_presets: Vec<YtDlpPreset>,
     /// Extra plain-English status text supplied by the coordinator.
     pub status_note: Option<String>,
+}
+
+/// Human-readable status pill label for a [`DownloadState`].
+pub fn state_pill_label(state: DownloadState) -> &'static str {
+    match state {
+        DownloadState::Queued => "QUEUED",
+        DownloadState::Grabbed => "GRABBED",
+        DownloadState::Downloading => "DOWNLOADING",
+        DownloadState::Paused => "PAUSED",
+        DownloadState::PausedQuota => "QUOTA PAUSED",
+        DownloadState::Extracting => "EXTRACTING",
+        DownloadState::PasswordNeeded => "PASSWORD NEEDED",
+        DownloadState::Completed => "COMPLETED",
+        DownloadState::Failed => "FAILED",
+    }
+}
+
+/// Default full list of quality presets shown before a video is probed.
+pub fn all_ytdlp_presets() -> Vec<YtDlpPreset> {
+    vec![
+        YtDlpPreset::Best,
+        YtDlpPreset::P1080,
+        YtDlpPreset::P720,
+        YtDlpPreset::Audio,
+    ]
 }
 
 impl DownloadView {
@@ -619,6 +646,7 @@ mod tests {
                     badge: Badge::Online,
                     source: SourceKind::Direct,
                     preset: YtDlpPreset::Best,
+                    available_presets: Vec::new(),
                     status_note: None,
                 }],
             }],

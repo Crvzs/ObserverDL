@@ -23,7 +23,7 @@ use observerdl_core::model::{
     NewPackage, PackageId, SegmentState,
 };
 use observerdl_core::paths::AppPaths;
-use observerdl_core::sanitize::{resolve_safe_child_path, to_windows_long_path};
+use observerdl_core::sanitize::{resolve_safe_child_path, sanitize_filename, to_windows_long_path};
 use observerdl_core::settings::Settings;
 use observerdl_engine::archive::{
     extract_package_force, process_completed_package, PackageExtractOutcome,
@@ -39,7 +39,7 @@ use observerdl_engine::throttle::SpeedLimiter;
 use observerdl_resolvers::{
     compiled_public_key, parse_verifying_key, BundleUpdater, BundleUpdaterConfig, InstallOptions,
     InstallReport, MediaToolManager, ResolverRegistry, SandboxConfig, SignedManifest, ToolKind,
-    UpdateOutcome, YtDlpBackend, YtDlpPreset, DEFAULT_BUNDLE_BASE_URL,
+    UpdateOutcome, YtDlpBackend, YtDlpPreset, YtDlpProbeResult, DEFAULT_BUNDLE_BASE_URL,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
@@ -74,6 +74,14 @@ pub enum UiCommand {
     RemovePackage(PackageId),
     /// Remove a single download row.
     RemoveDownload(DownloadId),
+    /// Remove all completed packages from queue history (never deletes files on disk).
+    ClearCompleted,
+    /// Surface a user-facing notification banner/toast (e.g., for shell open errors).
+    Notify {
+        title: String,
+        body: String,
+        is_error: bool,
+    },
     /// Update a package's destination directory and auto-extract flag.
     UpdatePackage {
         package_id: PackageId,
@@ -127,6 +135,10 @@ enum InternalEvent {
     MegaFolderResolved {
         url: String,
         result: Result<observerdl_engine::mega::api::MegaResolvedFolder, String>,
+    },
+    VideoProbed {
+        download_id: DownloadId,
+        result: Result<YtDlpProbeResult, String>,
     },
     ResolverUpdate(Result<UpdateOutcome, String>),
     ToolsInstalled(Result<Vec<InstallReport>, String>),
@@ -306,6 +318,7 @@ struct DownloadMeta {
     source: SourceKind,
     badge: Badge,
     preset: YtDlpPreset,
+    available_presets: Vec<YtDlpPreset>,
     status_note: Option<String>,
     /// Resolver-provided headers held strictly in memory for this transfer.
     ephemeral_headers: Option<EphemeralRequestHeaders>,
@@ -380,8 +393,8 @@ impl Coordinator {
         snapshot_tx: UnboundedSender<UiSnapshot>,
         internal_tx: UnboundedSender<InternalEvent>,
     ) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(config.paths.config_dir())?;
-        std::fs::create_dir_all(config.paths.data_dir())?;
+        std::fs::create_dir_all(to_windows_long_path(&config.paths.config_dir()))?;
+        std::fs::create_dir_all(to_windows_long_path(&config.paths.data_dir()))?;
 
         let db = Arc::new(Database::open(&config.paths.db_path())?);
         let recovered = db.recover_interrupted_downloads().unwrap_or(0);
@@ -604,6 +617,7 @@ impl Coordinator {
                     badge: meta.badge,
                     source: meta.source,
                     preset: meta.preset,
+                    available_presets: meta.available_presets,
                     status_note: meta.status_note,
                 });
             }
@@ -661,7 +675,14 @@ impl Coordinator {
         mut internal_rx: UnboundedReceiver<InternalEvent>,
     ) {
         let mut shutdown = false;
+        let mut last_progress_emit: Option<tokio::time::Instant> = None;
         self.emit();
+
+        // Honor opt-in automatic update checks on launch (off by default).
+        if self.settings.auto_check_updates && self.signing_key.is_some() {
+            self.handle_command(UiCommand::CheckResolverUpdates).await;
+            self.emit();
+        }
 
         while !shutdown {
             tokio::select! {
@@ -676,13 +697,25 @@ impl Coordinator {
                         Some(other) => {
                             self.handle_command(other).await;
                             self.emit();
+                            last_progress_emit = Some(tokio::time::Instant::now());
                         }
                     }
                 }
                 event = internal_rx.recv() => {
                     if let Some(event) = event {
+                        let is_progress_only = matches!(
+                            event,
+                            InternalEvent::Transfer(_, TransferEvent::Progress { .. })
+                        );
                         self.handle_internal(event).await;
-                        self.emit();
+                        if !is_progress_only
+                            || last_progress_emit
+                                .map(|ts| ts.elapsed() >= Duration::from_millis(100))
+                                .unwrap_or(true)
+                        {
+                            self.emit();
+                            last_progress_emit = Some(tokio::time::Instant::now());
+                        }
                     } else {
                         shutdown = true;
                     }
@@ -769,10 +802,20 @@ impl Coordinator {
                     live.bytes_per_sec = 0;
                 }
             }
-            TransferEvent::Paused | TransferEvent::PausedQuota | TransferEvent::Failed(_) => {
+            TransferEvent::Paused | TransferEvent::Failed(_) => {
                 if let Some(live) = self.live.get_mut(&download_id) {
                     live.bytes_per_sec = 0;
                 }
+            }
+            TransferEvent::PausedQuota => {
+                if let Some(live) = self.live.get_mut(&download_id) {
+                    live.bytes_per_sec = 0;
+                }
+                self.toast(
+                    "Mega bandwidth limit reached",
+                    "Paused cleanly — toggle VPN or wait for auto-resume",
+                    false,
+                );
             }
         }
     }
@@ -885,6 +928,49 @@ impl Coordinator {
                     self.toast(Badge::Offline.label(), note.clone(), true);
                     let package = stage_failure(&url, LinkClass::MegaFolder, Badge::Offline, note);
                     self.insert_staged_package(package);
+                }
+            },
+            InternalEvent::VideoProbed {
+                download_id,
+                result,
+            } => match result {
+                Ok(probe) => {
+                    let ext = probe.ext.clone().unwrap_or_else(|| "mp4".to_string());
+                    let display_name = probe.title.as_deref().map(|title| {
+                        let stem = sanitize_filename(title);
+                        let stem = stem.trim_end_matches('.');
+                        let stem = if stem.is_empty() { "video" } else { stem };
+                        format!("{stem}.{ext}")
+                    });
+                    let _ = self.db.update_download_metadata(
+                        download_id,
+                        probe.total_bytes,
+                        None,
+                        None,
+                        display_name.as_deref(),
+                    );
+                    if let Some(meta) = self.download_meta.get_mut(&download_id) {
+                        if !probe.available_presets.is_empty() {
+                            if !probe.available_presets.contains(&meta.preset) {
+                                meta.preset = probe.available_presets[0];
+                            }
+                            meta.available_presets = probe.available_presets;
+                        }
+                        meta.badge = Badge::Online;
+                        meta.status_note = None;
+                    }
+                    if let Some(name) = display_name {
+                        self.log(LogLevel::Info, format!("Probed video metadata: {name}"));
+                    }
+                }
+                Err(err) => {
+                    if let Some(meta) = self.download_meta.get_mut(&download_id) {
+                        meta.status_note = Some(format!("Video metadata unavailable ({err})"));
+                    }
+                    self.log(
+                        LogLevel::Warn,
+                        format!("yt-dlp probe skipped for download #{download_id}: {err}"),
+                    );
                 }
             },
             InternalEvent::ResolverUpdate(result) => match result {
@@ -1082,6 +1168,47 @@ impl Coordinator {
                     self.toast("Could not remove download", err.to_string(), true);
                 }
             }
+            UiCommand::ClearCompleted => {
+                let packages = self.db.list_packages().unwrap_or_default();
+                let mut cleared = 0usize;
+                for pkg in packages {
+                    let downloads = self
+                        .db
+                        .list_downloads_for_package(pkg.id)
+                        .unwrap_or_default();
+                    if !downloads.is_empty()
+                        && downloads
+                            .iter()
+                            .all(|record| record.state == DownloadState::Completed)
+                    {
+                        for record in &downloads {
+                            self.live.remove(&record.id);
+                            self.download_meta.remove(&record.id);
+                        }
+                        self.package_meta.remove(&pkg.id);
+                        if self.db.delete_package(pkg.id).is_ok() {
+                            cleared += 1;
+                        }
+                    }
+                }
+                self.log(
+                    LogLevel::Info,
+                    format!("Cleared {cleared} completed package(s) from history"),
+                );
+            }
+            UiCommand::Notify {
+                title,
+                body,
+                is_error,
+            } => {
+                let level = if is_error {
+                    LogLevel::Error
+                } else {
+                    LogLevel::Info
+                };
+                self.log(level, format!("{title}: {body}"));
+                self.toast(title, body, is_error);
+            }
             UiCommand::UpdatePackage {
                 package_id,
                 dest_dir,
@@ -1273,14 +1400,38 @@ impl Coordinator {
                     });
                 });
             }
-            LinkClass::MegaFile | LinkClass::Video | LinkClass::Direct => {
+            LinkClass::Video => {
+                let package = stage_direct(&url, LinkClass::Video);
+                let inserted_ids = self.insert_staged_package(package);
+                if let (Some(download_id), Some(tool)) =
+                    (inserted_ids.first().copied(), self.tools.resolve_yt_dlp())
+                {
+                    let ffmpeg_dir = self
+                        .tools
+                        .resolve_ffmpeg()
+                        .and_then(|ff| ff.path.parent().map(Path::to_path_buf));
+                    let backend = build_ytdlp_backend(&tool.path, YtDlpPreset::Best, ffmpeg_dir);
+                    let tx = self.internal_tx.clone();
+                    tokio::spawn(async move {
+                        let result = backend
+                            .probe_formats(&url)
+                            .await
+                            .map_err(|err| err.to_string());
+                        let _ = tx.send(InternalEvent::VideoProbed {
+                            download_id,
+                            result,
+                        });
+                    });
+                }
+            }
+            LinkClass::MegaFile | LinkClass::Direct => {
                 let package = stage_direct(&url, class);
-                self.insert_staged_package(package);
+                let _ = self.insert_staged_package(package);
             }
         }
     }
 
-    fn insert_staged_package(&mut self, package: StagedPackage) {
+    fn insert_staged_package(&mut self, package: StagedPackage) -> Vec<DownloadId> {
         let dest_dir = self.settings.default_download_dir.clone();
         let package_id = match self.db.create_package(&NewPackage {
             name: package.name.clone(),
@@ -1294,7 +1445,7 @@ impl Coordinator {
                     format!("Failed to stage package \"{}\": {err}", package.name),
                 );
                 self.toast("Could not stage link", err.to_string(), true);
-                return;
+                return Vec::new();
             }
         };
         self.package_meta.insert(
@@ -1305,7 +1456,7 @@ impl Coordinator {
                 extraction_note: None,
             },
         );
-        let mut inserted = 0usize;
+        let mut inserted_ids = Vec::with_capacity(package.downloads.len());
         for item in package.downloads {
             let record = NewDownload {
                 package_id,
@@ -1317,13 +1468,18 @@ impl Coordinator {
             };
             match self.db.add_download(&record) {
                 Ok(download_id) => {
-                    inserted += 1;
+                    inserted_ids.push(download_id);
                     self.download_meta.insert(
                         download_id,
                         DownloadMeta {
                             source: package.source,
                             badge: item.badge,
                             preset: item.preset,
+                            available_presets: if item.backend == BackendKind::YtDlp {
+                                crate::snapshot::all_ytdlp_presets()
+                            } else {
+                                Vec::new()
+                            },
                             status_note: item.status_note,
                             ephemeral_headers: item.ephemeral_headers,
                         },
@@ -1338,11 +1494,13 @@ impl Coordinator {
         self.log(
             LogLevel::Info,
             format!(
-                "Staged \"{}\" in Grabber ({inserted} file(s), {})",
+                "Staged \"{}\" in Grabber ({} file(s), {})",
                 package.name,
+                inserted_ids.len(),
                 package.source.label()
             ),
         );
+        inserted_ids
     }
 
     async fn start_download(&mut self, download_id: DownloadId) {
@@ -1365,31 +1523,38 @@ impl Coordinator {
             .or_insert_with(|| default_download_meta(&record))
             .clone();
 
-        let safe_full = match resolve_safe_child_path(&pkg.dest_dir, &record.filename) {
-            Ok(path) => path,
-            Err(err) => {
-                let message = format!("unsafe destination filename: {err}");
-                let _ = self.db.update_download_state(
-                    download_id,
-                    DownloadState::Failed,
-                    Some(&message),
-                );
-                self.log(
-                    LogLevel::Error,
-                    format!("Refusing to start download #{download_id}: {message}"),
-                );
-                self.toast("Download blocked", message, true);
-                return;
-            }
+        let (dest_dir, filename) = if record.backend == BackendKind::YtDlp {
+            // Let yt-dlp name media files via `%(title)s [%(id)s].%(ext)s` and persist
+            // the finalized filename back into SQLite upon completion.
+            (pkg.dest_dir.clone(), None)
+        } else {
+            let safe_full = match resolve_safe_child_path(&pkg.dest_dir, &record.filename) {
+                Ok(path) => path,
+                Err(err) => {
+                    let message = format!("unsafe destination filename: {err}");
+                    let _ = self.db.update_download_state(
+                        download_id,
+                        DownloadState::Failed,
+                        Some(&message),
+                    );
+                    self.log(
+                        LogLevel::Error,
+                        format!("Refusing to start download #{download_id}: {message}"),
+                    );
+                    self.toast("Download blocked", message, true);
+                    return;
+                }
+            };
+            let dir = safe_full
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| pkg.dest_dir.clone());
+            let leaf = safe_full
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(ToString::to_string);
+            (dir, leaf)
         };
-        let dest_dir = safe_full
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| pkg.dest_dir.clone());
-        let filename = safe_full
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(ToString::to_string);
         if let Err(err) = std::fs::create_dir_all(to_windows_long_path(&dest_dir)) {
             let message = format!("failed to create destination directory: {err}");
             let _ =
@@ -1808,6 +1973,11 @@ fn default_download_meta(record: &DownloadRecord) -> DownloadMeta {
         source,
         badge: Badge::Online,
         preset: YtDlpPreset::Best,
+        available_presets: if record.backend == BackendKind::YtDlp {
+            crate::snapshot::all_ytdlp_presets()
+        } else {
+            Vec::new()
+        },
         status_note: None,
         ephemeral_headers: None,
     }
@@ -1818,8 +1988,11 @@ fn redacted_proxy_list(encrypted: &[String]) -> Vec<String> {
         .iter()
         .filter_map(|blob| {
             let plaintext = dpapi::unprotect_string(blob).ok()?;
-            let entry = ProxyEntry::parse(&plaintext).ok()?;
-            Some(entry.redacted_url())
+            let redacted = ProxyEntry::parse(&plaintext)
+                .ok()
+                .map(|entry| entry.redacted_url());
+            drop_secret(plaintext);
+            redacted
         })
         .collect()
 }
@@ -1855,19 +2028,23 @@ fn build_ytdlp_backend(
 }
 
 fn drop_secret(mut secret: String) {
-    // Best-effort overwrite of the heap buffer with zero bytes before releasing it.
-    // SAFETY: every byte in `secret` is a valid u8 and we only touch its own allocation.
+    // Volatile overwrite prevents the compiler from eliding secret zeroing before drop.
+    // SAFETY: `secret` owns a valid mutable byte buffer of length `secret.len()`.
     unsafe {
-        secret.as_bytes_mut().fill(0);
+        let bytes = secret.as_bytes_mut();
+        for byte in bytes.iter_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
     }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     drop(secret);
 }
 
 fn write_export(path: &Path, content: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(to_windows_long_path(parent))?;
     }
-    std::fs::write(path, content)?;
+    std::fs::write(to_windows_long_path(path), content)?;
     Ok(())
 }
 

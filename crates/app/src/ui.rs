@@ -3,13 +3,14 @@
 //! side effects are queued as [`UiCommand`] values for the coordinator.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Layout, RichText, ScrollArea, Sense, Stroke,
     TextEdit, Ui, Vec2,
 };
+use observerdl_core::branding;
 use observerdl_core::model::{BackendKind, DownloadId, DownloadState, PackageId, SegmentState};
 use observerdl_core::sanitize::resolve_safe_child_path;
 use observerdl_core::settings::Settings;
@@ -17,13 +18,15 @@ use observerdl_resolvers::YtDlpPreset;
 
 use crate::coordinator::{CoordinatorHandle, UiCommand};
 use crate::snapshot::{
-    format_bytes, format_eta, format_speed, Badge, DownloadView, EngineState, LogEntry, LogLevel,
-    PackageView, SourceKind, UiSnapshot, View,
+    format_bytes, format_eta, format_speed, state_pill_label, Badge, DownloadView, EngineState,
+    LogEntry, LogLevel, PackageView, SourceKind, UiSnapshot, View,
 };
 use crate::theme::{
     self, alpha, bone, ButtonKind, BLOOD, BONE_100, BONE_300, BONE_500, INK_800, INK_850, INK_900,
     INK_950, PAPER, SODIUM, VERDIGRIS, YELLOW,
 };
+use crate::tray::{self, TrayAction};
+use crate::urls::{extract_http_urls, ClipboardFilter};
 
 const VIEWS: [View; 5] = [
     View::Grabber,
@@ -47,6 +50,11 @@ pub struct ObserverApp {
     proxy_input: String,
     export_path: String,
     speed_limit_kbps: u32,
+    clipboard_filter: ClipboardFilter,
+    clipboard_seeded: bool,
+    last_clipboard_poll: Option<Instant>,
+    force_quit: bool,
+    minimized_to_tray_notified: bool,
 }
 
 impl ObserverApp {
@@ -79,6 +87,11 @@ impl ObserverApp {
             proxy_input: String::new(),
             export_path,
             speed_limit_kbps,
+            clipboard_filter: ClipboardFilter::new(),
+            clipboard_seeded: false,
+            last_clipboard_poll: None,
+            force_quit: false,
+            minimized_to_tray_notified: false,
         }
     }
 
@@ -108,6 +121,11 @@ impl ObserverApp {
             proxy_input: String::new(),
             export_path,
             speed_limit_kbps,
+            clipboard_filter: ClipboardFilter::new(),
+            clipboard_seeded: false,
+            last_clipboard_poll: None,
+            force_quit: false,
+            minimized_to_tray_notified: false,
         }
     }
 
@@ -151,6 +169,26 @@ impl ObserverApp {
         self.dispatch(UiCommand::UpdateSettings(next));
     }
 
+    fn open_folder_or_notify(&mut self, dir: &Path) {
+        if let Err(err) = crate::shell::open_folder(dir) {
+            self.dispatch(UiCommand::Notify {
+                title: "Could not open folder".to_string(),
+                body: err.to_string(),
+                is_error: true,
+            });
+        }
+    }
+
+    fn reveal_file_or_notify(&mut self, file: &Path) {
+        if let Err(err) = crate::shell::reveal_file(file) {
+            self.dispatch(UiCommand::Notify {
+                title: "Could not reveal file".to_string(),
+                body: err.to_string(),
+                is_error: true,
+            });
+        }
+    }
+
     /// Renders a full Observer OS frame. Public so the screenshot harness can
     /// drive the exact same UI without a coordinator or tray.
     pub fn draw(&mut self, ctx: &egui::Context) {
@@ -164,7 +202,7 @@ impl ObserverApp {
                     theme::logo(ui, 26.0);
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("ObserverDL")
+                        RichText::new(branding::APP_NAME)
                             .font(theme::display(19.0))
                             .color(BONE_100),
                     );
@@ -174,16 +212,24 @@ impl ObserverApp {
                             .color(BONE_500),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        theme::status_pill(
-                            ui,
-                            &format!("{} ACTIVE", format_speed(self.snapshot.aggregate_speed_bps)),
-                            if self.snapshot.aggregate_speed_bps > 0 {
-                                SODIUM
-                            } else {
-                                BONE_500
-                            },
-                            BONE_300,
-                        );
+                        let (pill_label, pill_dot) = match self.snapshot.engine_state {
+                            EngineState::Idle if self.snapshot.aggregate_speed_bps == 0 => {
+                                ("IDLE".to_string(), BONE_500)
+                            }
+                            other => (
+                                format!(
+                                    "{} · {}",
+                                    format_speed(self.snapshot.aggregate_speed_bps),
+                                    other.label()
+                                ),
+                                if other == EngineState::Active {
+                                    SODIUM
+                                } else {
+                                    BONE_500
+                                },
+                            ),
+                        };
+                        theme::status_pill(ui, &pill_label, pill_dot, BONE_300);
                         ui.label(
                             RichText::new(format!(
                                 "{} / {}",
@@ -199,17 +245,19 @@ impl ObserverApp {
 
         self.draw_footer(ctx);
 
-        if self.drawer_open {
-            self.draw_drawer(ctx);
-        }
-
         egui::SidePanel::left("observer-rail")
-            .resizable(false)
-            .exact_width(248.0)
+            .resizable(true)
+            .default_width(248.0)
+            .min_width(210.0)
+            .max_width(340.0)
             .frame(theme::rail_frame())
             .show(ctx, |ui| {
                 self.draw_rail(ui);
             });
+
+        if self.drawer_open {
+            self.draw_drawer(ctx);
+        }
 
         egui::CentralPanel::default()
             .frame(theme::central_frame())
@@ -315,7 +363,7 @@ impl ObserverApp {
             theme::logo(ui, 34.0);
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("ObserverDL")
+                    RichText::new(branding::APP_NAME)
                         .font(theme::display(20.0))
                         .color(BONE_100),
                 );
@@ -492,7 +540,7 @@ impl ObserverApp {
                         }
                         if theme::button(
                             ui,
-                            "Stage All Grabbed",
+                            "Start All Grabbed",
                             ButtonKind::Secondary,
                             !grabber.is_empty(),
                         )
@@ -666,12 +714,14 @@ impl ObserverApp {
                 });
             }
 
-            let quality = package
+            let video_dl = package
                 .downloads
                 .iter()
-                .find(|d| d.backend == BackendKind::YtDlp)
-                .map(|d| d.preset);
-            if let Some(quality) = quality {
+                .find(|d| d.backend == BackendKind::YtDlp);
+            if let Some(video_dl) = video_dl {
+                let quality = video_dl.preset;
+                let video_id = video_dl.id;
+                let allowed = &video_dl.available_presets;
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label(
@@ -685,17 +735,14 @@ impl ObserverApp {
                         (YtDlpPreset::P720, "720p"),
                         (YtDlpPreset::Audio, "Audio only"),
                     ] {
+                        if !allowed.is_empty() && !allowed.contains(&preset) {
+                            continue;
+                        }
                         if theme::chip(ui, label, quality == preset).clicked() {
-                            if let Some(download) = package
-                                .downloads
-                                .iter()
-                                .find(|d| d.backend == BackendKind::YtDlp)
-                            {
-                                self.dispatch(UiCommand::SetPreset {
-                                    download_id: download.id,
-                                    preset,
-                                });
-                            }
+                            self.dispatch(UiCommand::SetPreset {
+                                download_id: video_id,
+                                preset,
+                            });
                         }
                     }
                 });
@@ -858,9 +905,7 @@ impl ObserverApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if theme::small(ui, "OPEN FOLDER").clicked() {
-                        if let Err(err) = crate::shell::open_folder(&package.dest_dir) {
-                            eprintln!("{err:#}");
-                        }
+                        self.open_folder_or_notify(&package.dest_dir);
                     }
                 });
             });
@@ -922,7 +967,7 @@ impl ObserverApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     theme::status_pill(
                         ui,
-                        &download.state.as_str().to_ascii_uppercase(),
+                        state_pill_label(download.state),
                         state_color,
                         state_color,
                     );
@@ -932,7 +977,14 @@ impl ObserverApp {
 
             ui.horizontal(|ui| {
                 let width = (ui.available_width() * 0.46).max(120.0);
-                theme::segmented_bar(ui, width, download.progress_fraction(), state_color);
+                theme::segment_activity_bar(
+                    ui,
+                    width,
+                    &download.segments,
+                    download.total_bytes,
+                    download.progress_fraction(),
+                    state_color,
+                );
                 ui.add_space(8.0);
                 let eta = download
                     .eta_seconds()
@@ -1042,6 +1094,18 @@ impl ObserverApp {
                     theme::stat_cell(ui, "FILES", &completed_files.to_string(), BONE_100);
                     ui.add_space(28.0);
                     theme::stat_cell(ui, "SIZE", &format_bytes(total_bytes), BONE_100);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::button(
+                            ui,
+                            "Clear Completed",
+                            ButtonKind::Secondary,
+                            !packages.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            self.dispatch(UiCommand::ClearCompleted);
+                        }
+                    });
                 });
                 ui.add_space(12.0);
 
@@ -1070,9 +1134,7 @@ impl ObserverApp {
                                     self.dispatch(UiCommand::RemovePackage(package.id));
                                 }
                                 if theme::small(ui, "OPEN FOLDER").clicked() {
-                                    if let Err(err) = crate::shell::open_folder(&package.dest_dir) {
-                                        eprintln!("{err:#}");
-                                    }
+                                    self.open_folder_or_notify(&package.dest_dir);
                                 }
                             });
                         });
@@ -1097,21 +1159,19 @@ impl ObserverApp {
                         ui.add_space(6.0);
                         for download in &package.downloads {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("✓").font(theme::mono(10.0)).color(VERDIGRIS),
-                                );
+                                theme::checkmark(ui, 12.0, VERDIGRIS);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if theme::small(ui, "REVEAL FILE").clicked() {
                                         match resolve_safe_child_path(
                                             &package.dest_dir,
                                             &download.filename,
                                         ) {
-                                            Ok(path) => {
-                                                if let Err(err) = crate::shell::reveal_file(&path) {
-                                                    eprintln!("{err:#}");
-                                                }
-                                            }
-                                            Err(err) => eprintln!("{err:#}"),
+                                            Ok(path) => self.reveal_file_or_notify(&path),
+                                            Err(err) => self.dispatch(UiCommand::Notify {
+                                                title: "Could not reveal file".to_string(),
+                                                body: err.to_string(),
+                                                is_error: true,
+                                            }),
                                         }
                                     }
                                     ui.label(
@@ -1589,14 +1649,10 @@ impl ObserverApp {
             self.dispatch(UiCommand::ClearProxies);
         }
         if open_config {
-            if let Err(err) = crate::shell::open_folder(&paths.config_dir) {
-                eprintln!("{err:#}");
-            }
+            self.open_folder_or_notify(&paths.config_dir);
         }
         if open_data {
-            if let Err(err) = crate::shell::open_folder(&paths.data_dir) {
-                eprintln!("{err:#}");
-            }
+            self.open_folder_or_notify(&paths.data_dir);
         }
         if changed {
             if next.global_speed_limit_bps != current.global_speed_limit_bps {
@@ -1817,20 +1873,117 @@ impl ObserverApp {
         if let Some(snapshot) = coordinator.try_recv_snapshot() {
             self.snapshot = snapshot;
         }
-        #[cfg(windows)]
-        while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-            match event.id().as_ref() {
-                "quit" => {
+
+        // System tray menu & icon click events.
+        for action in tray::poll_tray_actions() {
+            match action {
+                TrayAction::Open => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::PauseAll => self.dispatch(UiCommand::PauseAll),
+                TrayAction::ResumeAll => self.dispatch(UiCommand::ResumeAll),
+                TrayAction::Quit => {
+                    self.force_quit = true;
                     if let Some(mut handle) = self.coordinator.take() {
                         handle.shutdown();
                     }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
                 }
-                "open" => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                _ => {}
             }
+        }
+
+        // Minimize cleanly to the system tray if closed while transfers are active.
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if close_requested
+            && !self.force_quit
+            && tray::is_tray_installed()
+            && self.snapshot.engine_state == EngineState::Active
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            if !self.minimized_to_tray_notified {
+                self.minimized_to_tray_notified = true;
+                self.dispatch(UiCommand::Notify {
+                    title: format!("{} minimized to tray", branding::APP_NAME),
+                    body: "Active downloads continue quietly in the background".to_string(),
+                    is_error: false,
+                });
+            }
+        }
+
+        // Global Ctrl+V paste (when no text input owns focus) stages links directly into Grabber.
+        if !ctx.wants_keyboard_input() {
+            let pasted_texts: Vec<String> = ctx.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::Paste(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            for text in pasted_texts {
+                let urls = extract_http_urls(&text);
+                if !urls.is_empty() {
+                    self.dispatch(UiCommand::AddLinks(urls.join("\n")));
+                    self.view = View::Grabber;
+                }
+            }
+        }
+
+        // Drag-and-drop link files (.url / .txt) onto the window.
+        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
+        if !dropped.is_empty() {
+            let mut dropped_urls = Vec::new();
+            for file in dropped {
+                if let Some(path) = file.path {
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        if meta.len() <= 256 * 1024 {
+                            if let Ok(text) = std::fs::read_to_string(&path) {
+                                dropped_urls.extend(extract_http_urls(&text));
+                            }
+                        }
+                    }
+                }
+            }
+            if !dropped_urls.is_empty() {
+                self.dispatch(UiCommand::AddLinks(dropped_urls.join("\n")));
+                self.view = View::Grabber;
+            }
+        }
+
+        // Opt-in clipboard watching (strictly off by default; seeds current contents on enable).
+        if self.snapshot.settings.clipboard_watch {
+            let due = self
+                .last_clipboard_poll
+                .map(|ts| ts.elapsed() >= Duration::from_millis(600))
+                .unwrap_or(true);
+            if due {
+                self.last_clipboard_poll = Some(Instant::now());
+                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                    if let Ok(text) = clipboard.get_text() {
+                        if !self.clipboard_seeded {
+                            // Seed current clipboard content so toggling watch ON does not grab stale links.
+                            let _ = self.clipboard_filter.accept_new(&text);
+                            self.clipboard_seeded = true;
+                        } else {
+                            let fresh = self.clipboard_filter.accept_new(&text);
+                            if !fresh.is_empty() {
+                                self.dispatch(UiCommand::AddLinks(fresh.join("\n")));
+                                self.view = View::Grabber;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if self.clipboard_seeded {
+            self.clipboard_seeded = false;
+            self.clipboard_filter.clear();
+            self.last_clipboard_poll = None;
         }
 
         ctx.request_repaint_after(Duration::from_millis(80));
@@ -1967,7 +2120,10 @@ fn empty_state(ui: &mut Ui, title: &str, body: &str) {
 fn settings_section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
     ui.label(RichText::new(title).font(theme::mono(9.0)).color(SODIUM));
     ui.add_space(4.0);
-    theme::card_frame().show(ui, body);
+    theme::card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        body(ui);
+    });
 }
 
 fn kv(ui: &mut Ui, key: &str, value: &str) {

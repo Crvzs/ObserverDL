@@ -10,12 +10,26 @@ use observerdl_app::coordinator::{CoordinatorConfig, CoordinatorHandle};
 use observerdl_app::fixtures::SCREENSHOT_STATES;
 use observerdl_app::snapshot::UiSnapshot;
 use observerdl_app::ui::ObserverApp;
+use observerdl_core::branding;
 use observerdl_core::paths::AppPaths;
+use observerdl_core::sanitize::to_windows_long_path;
 
-const APP_TITLE: &str = "ObserverDL";
 const SCREENSHOT_FRAMES: u32 = 120;
 const SCREENSHOT_INITIAL_DELAY_MS: u64 = 750;
 const MAX_BLANK_RETRIES: u32 = 3;
+
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+    #[cfg(windows)]
+    {
+        setup.instance_descriptor.backends =
+            eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::GL;
+    }
+    eframe::egui_wgpu::WgpuConfiguration {
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -61,20 +75,20 @@ fn main() -> anyhow::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(APP_TITLE)
+            .with_title(branding::APP_NAME)
             .with_icon(Arc::new(observerdl_app::theme::app_icon()))
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([1024.0, 680.0]),
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
 
     let result = eframe::run_native(
-        APP_TITLE,
+        branding::APP_NAME,
         native_options,
         Box::new(move |cc| {
             observerdl_app::theme::install(&cc.egui_ctx);
-            #[cfg(windows)]
             let _ = observerdl_app::tray::install_tray();
             Ok(Box::new(ObserverApp::live(handle, initial)))
         }),
@@ -100,16 +114,17 @@ fn run_screenshot(path: &Path, state: &str, size: &str) -> anyhow::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(format!("{APP_TITLE} — {normalized}"))
+            .with_title(format!("{} — {normalized}", branding::APP_NAME))
             .with_active(false)
             .with_inner_size([width as f32, height as f32])
             .with_min_inner_size([width as f32, height as f32]),
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
 
     let result = eframe::run_native(
-        APP_TITLE,
+        branding::APP_NAME,
         native_options,
         Box::new(move |cc| {
             observerdl_app::theme::install(&cc.egui_ctx);
@@ -224,11 +239,11 @@ fn save_screenshot(path: &Path, image: &egui::ColorImage) -> anyhow::Result<()> 
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        std::fs::create_dir_all(parent).with_context(|| {
+        std::fs::create_dir_all(to_windows_long_path(parent)).with_context(|| {
             format!("failed to create screenshot directory {}", parent.display())
         })?;
     }
-    let file = std::fs::File::create(path)
+    let file = std::fs::File::create(to_windows_long_path(path))
         .with_context(|| format!("failed to create screenshot {}", path.display()))?;
     let mut encoder = png::Encoder::new(file, image.width() as u32, image.height() as u32);
     encoder.set_color(png::ColorType::Rgba);

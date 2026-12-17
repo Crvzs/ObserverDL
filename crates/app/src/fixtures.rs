@@ -61,9 +61,9 @@ fn base_settings() -> Settings {
 fn base_paths() -> PathsView {
     PathsView {
         config_dir: PathBuf::from(r"C:\Users\Alex\AppData\Roaming\ObserverDL"),
-        data_dir: PathBuf::from(r"C:\Users\Alex\AppData\Local\ObserverDL"),
-        resolvers_dir: PathBuf::from(r"C:\Users\Alex\AppData\Local\ObserverDL\resolvers"),
-        tools_dir: PathBuf::from(r"C:\Users\Alex\AppData\Local\ObserverDL\tools"),
+        data_dir: PathBuf::from(r"C:\Users\Alex\AppData\Roaming\ObserverDL"),
+        resolvers_dir: PathBuf::from(r"C:\Users\Alex\AppData\Roaming\ObserverDL\resolvers"),
+        tools_dir: PathBuf::from(r"C:\Users\Alex\AppData\Roaming\ObserverDL\tools"),
         is_portable: false,
     }
 }
@@ -78,7 +78,7 @@ fn registry_fixture() -> RegistryView {
             vec!["pixeldrain.com", "pixeldrain.net"],
         ),
         (
-            "google-drive",
+            "google_drive",
             "1.0.0",
             vec!["drive.google.com", "docs.google.com"],
         ),
@@ -184,6 +184,11 @@ fn item(
         badge,
         source,
         preset: YtDlpPreset::Best,
+        available_presets: if backend == BackendKind::YtDlp {
+            crate::snapshot::all_ytdlp_presets()
+        } else {
+            Vec::new()
+        },
         status_note: None,
     }
 }

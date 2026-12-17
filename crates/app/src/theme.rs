@@ -379,6 +379,70 @@ pub fn segmented_bar(ui: &mut Ui, width: f32, progress: f32, color: Color32) -> 
     response
 }
 
+/// Per-segment activity bar displaying each live [`observerdl_core::model::SegmentState`]
+/// range proportionally across the bar width, falling back to [`segmented_bar`] when no
+/// segment checkpoints exist yet.
+pub fn segment_activity_bar(
+    ui: &mut Ui,
+    width: f32,
+    segments: &[observerdl_core::model::SegmentState],
+    total_bytes: Option<u64>,
+    fallback_progress: f32,
+    color: Color32,
+) -> Response {
+    if segments.is_empty() {
+        return segmented_bar(ui, width, fallback_progress, color);
+    }
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 10.0), Sense::hover());
+    let painter = ui.painter();
+    let seg_total: u64 = segments
+        .iter()
+        .map(|s| s.end_byte.saturating_sub(s.start_byte).saturating_add(1))
+        .sum();
+    let denom = total_bytes.filter(|t| *t > 0).unwrap_or(seg_total).max(1) as f32;
+    let gap = if segments.len() > 1 { 1.5 } else { 0.0 };
+    let usable_w = (rect.width() - gap * (segments.len().saturating_sub(1)) as f32).max(1.0);
+
+    let mut cursor_x = rect.left();
+    for (idx, seg) in segments.iter().enumerate() {
+        let seg_len = seg
+            .end_byte
+            .saturating_sub(seg.start_byte)
+            .saturating_add(1)
+            .max(1);
+        let seg_w = if idx + 1 == segments.len() {
+            (rect.right() - cursor_x).max(2.0)
+        } else {
+            ((seg_len as f32 / denom) * usable_w).max(2.0)
+        };
+        let cell = Rect::from_min_size(
+            Pos2::new(cursor_x, rect.top()),
+            Vec2::new(seg_w.min((rect.right() - cursor_x).max(0.0)), rect.height()),
+        );
+        painter.rect_filled(cell, CornerRadius::same(0), INK_700);
+        let frac = (seg.downloaded_bytes as f32 / seg_len as f32).clamp(0.0, 1.0);
+        if frac > 0.0 {
+            let fill_color = if seg.done { VERDIGRIS } else { color };
+            let fill = Rect::from_min_size(cell.min, Vec2::new(cell.width() * frac, cell.height()));
+            painter.rect_filled(fill, CornerRadius::same(0), fill_color);
+        }
+        cursor_x = cell.right() + gap;
+    }
+    response
+}
+
+/// Crisp vector checkmark painted directly so typography never shows missing-glyph boxes.
+pub fn checkmark(ui: &mut Ui, size: f32, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let p1 = Pos2::new(rect.left() + rect.width() * 0.16, rect.top() + rect.height() * 0.54);
+    let p2 = Pos2::new(rect.left() + rect.width() * 0.42, rect.top() + rect.height() * 0.78);
+    let p3 = Pos2::new(rect.left() + rect.width() * 0.86, rect.top() + rect.height() * 0.24);
+    let stroke = Stroke::new(1.75_f32, color);
+    ui.painter().line_segment([p1, p2], stroke);
+    ui.painter().line_segment([p2, p3], stroke);
+    response
+}
+
 pub fn paint_segmented(painter: &egui::Painter, rect: Rect, progress: f32, color: Color32) {
     let cells = 10usize;
     let gap = 2.0;

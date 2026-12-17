@@ -370,5 +370,70 @@ async fn loopback_encrypted_archive_requires_password_and_keeps_it_in_memory() {
     assert!(!settings_raw.contains("secret123"));
     assert!(!settings_raw.contains("wrong-password"));
 
+    // ClearCompleted removes finished packages from queue history without deleting files on disk.
+    assert!(handle.send(UiCommand::ClearCompleted));
+    let cleared = wait_for(&mut handle, "completed history cleared", |snapshot| {
+        snapshot.completed_count() == 0 && snapshot.packages.is_empty()
+    })
+    .await;
+    assert!(cleared.packages.is_empty());
+    assert!(
+        extracted_file.is_file() && archive_path.is_file(),
+        "ClearCompleted must never delete downloaded or extracted files on disk"
+    );
+
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_http_download_completes_and_state_pill_labels_are_clean() {
+    assert_eq!(
+        observerdl_app::snapshot::state_pill_label(DownloadState::PausedQuota),
+        "QUOTA PAUSED"
+    );
+    assert_eq!(
+        observerdl_app::snapshot::state_pill_label(DownloadState::PasswordNeeded),
+        "PASSWORD NEEDED"
+    );
+
+    let payload = vec![0xABu8; 256 * 1024];
+    let server = MockHttpServer::start(MockServerConfig {
+        body: payload.clone(),
+        support_ranges: true,
+        ..Default::default()
+    })
+    .await;
+
+    let dir = tempdir().unwrap();
+    let out_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let paths = AppPaths::from_data_dir(dir.path().join("app-data"));
+    let mut handle = start(paths);
+
+    let initial = handle.take_initial_snapshot().expect("initial snapshot");
+    let mut next = initial.settings.clone();
+    next.default_download_dir = out_dir.clone();
+    next.auto_extract_archives = false;
+    assert!(handle.send(UiCommand::UpdateSettings(next)));
+    wait_for(&mut handle, "settings saved", |snapshot| {
+        snapshot.settings.default_download_dir == out_dir
+    })
+    .await;
+
+    assert!(handle.send(UiCommand::AddLinks(server.url("/sample.bin"))));
+    let staged = wait_for(&mut handle, "sample staged", |snapshot| {
+        snapshot.grabber_count() == 1
+    })
+    .await;
+    let package_id = staged.packages[0].id;
+
+    assert!(handle.send(UiCommand::StartPackage(package_id)));
+    let completed = wait_for(&mut handle, "sample completed", |snapshot| {
+        snapshot.completed_count() == 1
+    })
+    .await;
+    assert_eq!(completed.packages[0].downloads[0].state, DownloadState::Completed);
+    assert_eq!(std::fs::read(out_dir.join("sample.bin")).unwrap(), payload);
+
     handle.shutdown();
 }

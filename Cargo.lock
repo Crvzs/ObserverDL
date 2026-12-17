@@ -3300,7 +3300,6 @@ dependencies = [
  "ed25519-dalek",
  "eframe",
  "egui",
- "muda",
  "observerdl-core",
  "observerdl-engine",
  "observerdl-resolvers",
