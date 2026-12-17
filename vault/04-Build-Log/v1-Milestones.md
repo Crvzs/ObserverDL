@@ -13,8 +13,22 @@ Back to [[00-Home]]. Live table: [[Roadmap.base]].
 1. **[[M1-Foundation-HTTP-Engine]]** *(Completed)* — Git repository, Cargo workspace, Obsidian second-brain `vault/`, `crates/core` domain + SQLite WAL store + DPAPI + portable path boundaries, `crates/engine` dynamic segmented HTTP downloader with work-stealing, NTFS sparse `.part` writes, and mock HTTP test harness, plus headless `observerdl-cli` smoke runner.
 2. **[[M2-Mega-Proxy-Pool]]** *(Completed)* — Native [[Mega-Protocol]] public file/folder decryption, streaming AES-128-CTR offset math & chunked CBC-MAC verification, HTTP `509` clean pause + Win32 local IP/route change auto-resume, DPAPI-protected BYO HTTP/SOCKS5 proxy pool, multi-part archive extractor (`.zip`, `.7z`, `.rar`) with zip-slip safety and `PasswordNeeded` handling, and CLI Mega/proxy/extract wiring.
 3. **[[M3-Lua-Resolvers-Media]]** *(Completed)* — Locked-down `mlua` sandbox ([[Lua-Resolvers]]), Ed25519-signed GitHub Releases bundle loader, v1 hoster scripts ([[MediaFire]], [[Gofile]], [[Pixeldrain]], [[Google-Drive]], [[1Fichier]]), and on-demand checksum-verified `yt-dlp` + LGPL `ffmpeg`.
-4. **[[M4-Browser-Bridge-Extractor|M4: Observer OS UI]]** — [[Observer-OS-UI]] (`eframe`/`egui` + `wgpu` DX12/WARP), Observer OS theme & fonts, Grabber/Downloads/Completed/Resolvers/Settings views, collapsible detail drawer, system tray + Windows toasts, and `--screenshot` verification pipeline.
-5. **[[M5-Observer-OS-UI-Release|M5: Browser Bridge & Release]]** — Unpacked MV3 browser extension + `crates/native-host` named-pipe bridge ([[Browser-Bridge]]) with ephemeral session cookies, plus Inno Setup installer, portable zip, `SHA256SUMS.txt`, notices, and Winget manifest.
+4. **[[M4-Browser-Bridge-Extractor|M4: Observer OS UI]]** *(Completed)* — [[Observer-OS-UI]] (`eframe`/`egui` + `wgpu` DX12/WARP), Observer OS theme & fonts, Grabber/Downloads/Completed/Resolvers/Settings views, collapsible detail drawer, system tray + Windows toasts, and `--screenshot` verification pipeline.
+5. **[[M5-Observer-OS-UI-Release|M5: Browser Bridge & Release]]** *(Planned)* — Unpacked MV3 browser extension + `crates/native-host` named-pipe bridge ([[Browser-Bridge]]) with ephemeral session cookies, plus Inno Setup installer, portable zip, `SHA256SUMS.txt`, notices, and Winget manifest.
+
+## M4 Completion Criteria & Verified Commands
+
+- **Criteria met:**
+  - `crates/app` (`observerdl-app` / `observerdl`) on `eframe`/`egui` 0.32 `wgpu` with Observer OS tokens and bundled Fraunces/Archivo/Departure Mono fonts; launches with zero outbound network calls, `auto_check_updates = false`, `clipboard_watch = false`, and embedded resolver baseline loaded.
+  - Full UI: left rail (Grabber, Downloads, Completed, Resolvers, Settings, + Add Links, aggregate speed, pause/resume all, speed limit), Grabber grouped packages/Mega folder tree/quality presets/media-tools CTA, Downloads segmented bars + inline `PasswordNeeded` unlock, Completed with safe `explorer.exe` open/reveal, Resolvers bundle/Lua/tools management, Settings general/archives/privacy/DPAPI proxy pool, collapsible drawer (segment map/resolver details/session log export), and paper footer.
+  - Offline `CoordinatorHandle` actor wired to M1–M3 engines; archive passwords stay in memory only and are discarded after extraction; proxy URLs are displayed only via `ProxyEntry::redacted_url()` and persisted only as `protect_string` ciphertext.
+  - Windows tray/toasts guarded to live interactive runs; `--screenshot` pipeline validates states and ≥800×600 viewport, rejects uniform captures, writes real RGBA PNGs for all six states, and exits 0.
+  - Integration tests: `offline_coordinator` (offline startup/direct-link staging, DPAPI proxy redaction/persistence, loopback encrypted archive password flow) and `screenshot_e2e` (all six states + negative validation).
+- **Verified commands:**
+  - `cargo test --workspace --all-features`
+  - `cargo test --workspace`
+  - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
 
 ## M3 Completion Criteria & Verified Commands
 

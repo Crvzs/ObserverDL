@@ -284,6 +284,50 @@ impl Database {
         Ok(())
     }
 
+    /// Updates a package's destination directory and auto-extract flag.
+    pub fn update_package(
+        &self,
+        id: PackageId,
+        dest_dir: &Path,
+        auto_extract: bool,
+    ) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        let dest_dir = dest_dir
+            .to_str()
+            .context("package destination path is not valid UTF-8")?;
+        let now = Utc::now().to_rfc3339();
+        let affected = conn
+            .execute(
+                "UPDATE packages
+                 SET dest_dir = ?1, auto_extract = ?2, updated_at = ?3
+                 WHERE id = ?4",
+                params![dest_dir, bool_to_int(auto_extract), now, id.0],
+            )
+            .context("failed to update package")?;
+        anyhow::ensure!(affected > 0, "package {} not found", id.0);
+        Ok(())
+    }
+
+    /// Deletes a package and (via `ON DELETE CASCADE`) all of its downloads and segments.
+    ///
+    /// Never touches downloaded files on disk.
+    pub fn delete_package(&self, id: PackageId) -> anyhow::Result<bool> {
+        let conn = self.lock()?;
+        let affected = conn
+            .execute("DELETE FROM packages WHERE id = ?1", params![id.0])
+            .context("failed to delete package")?;
+        Ok(affected > 0)
+    }
+
+    /// Deletes a single download row and its segment checkpoints without touching files on disk.
+    pub fn delete_download(&self, id: DownloadId) -> anyhow::Result<bool> {
+        let conn = self.lock()?;
+        let affected = conn
+            .execute("DELETE FROM downloads WHERE id = ?1", params![id.0])
+            .context("failed to delete download")?;
+        Ok(affected > 0)
+    }
+
     /// Updates a download's lifecycle state and error message.
     pub fn update_download_state(
         &self,

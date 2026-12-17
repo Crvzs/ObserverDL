@@ -1,0 +1,45 @@
+[package]
+name = "observerdl-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "observerdl_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "observerdl"
+path = "src/main.rs"
+
+[dependencies]
+observerdl-core = { path = "../core" }
+observerdl-engine = { path = "../engine" }
+observerdl-resolvers = { path = "../resolvers" }
+anyhow = "1"
+arboard = "3.7"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "2.2"
+eframe = { version = "0.32", features = ["wgpu"] }
+egui = { version = "0.32", features = ["accesskit", "default_fonts"] }
+png = "0.18"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+muda = { version = "0.22", default-features = false }
+tauri-winrt-notification = "0.8"
+tray-icon = { version = "0.28", default-features = false }
+
+[dev-dependencies]
+axum = "0.8"
+observerdl-engine = { path = "../engine", features = ["test-utils"] }
+tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate", "aes-crypto"] }
+sha2 = "0.10"

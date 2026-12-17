@@ -36,6 +36,6 @@ date: 2026-12-16
 
 ## Build Log & Roadmap
 
-See [[v1-Milestones]] for full milestone details.
+See [[v1-Milestones]] for full milestone details. M1–M4 are complete (M4 delivered the native [[Observer-OS-UI]] desktop app in `crates/app`); M5 is [[M5-Observer-OS-UI-Release|Browser Bridge & Windows Release Packaging]].
 
 ![[Roadmap.base]]

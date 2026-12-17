@@ -48,6 +48,20 @@ impl AppPaths {
         Self::resolve_for_exe(exe_dir)
     }
 
+    /// Builds an explicit non-portable layout rooted at `data_dir`.
+    ///
+    /// Used by the desktop app's `--data-dir` override and deterministic tests so
+    /// configuration, SQLite state, resolver bundles, and tools all live under one
+    /// caller-supplied directory.
+    pub fn from_data_dir(data_dir: impl Into<PathBuf>) -> Self {
+        let data_dir = data_dir.into();
+        Self {
+            is_portable: false,
+            config_dir: data_dir.clone(),
+            data_dir,
+        }
+    }
+
     /// Directory containing configuration files (`settings.json`).
     pub fn config_dir(&self) -> PathBuf {
         self.config_dir.clone()

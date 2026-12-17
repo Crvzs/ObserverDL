@@ -1,0 +1,2127 @@
+//! Observer OS desktop UI: left rail, observation deck, bottom drawer, and
+//! paper footer strip. Rendering is deterministic from a [`UiSnapshot`] and
+//! side effects are queued as [`UiCommand`] values for the coordinator.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, Layout, RichText, ScrollArea, Sense, Stroke,
+    TextEdit, Ui, Vec2,
+};
+use observerdl_core::model::{BackendKind, DownloadId, DownloadState, PackageId, SegmentState};
+use observerdl_core::sanitize::resolve_safe_child_path;
+use observerdl_core::settings::Settings;
+use observerdl_resolvers::YtDlpPreset;
+
+use crate::coordinator::{CoordinatorHandle, UiCommand};
+use crate::snapshot::{
+    format_bytes, format_eta, format_speed, Badge, DownloadView, EngineState, LogEntry, LogLevel,
+    PackageView, SourceKind, UiSnapshot, View,
+};
+use crate::theme::{
+    self, alpha, bone, ButtonKind, BLOOD, BONE_100, BONE_300, BONE_500, INK_800, INK_850, INK_900,
+    INK_950, PAPER, SODIUM, VERDIGRIS, YELLOW,
+};
+
+const VIEWS: [View; 5] = [
+    View::Grabber,
+    View::Downloads,
+    View::Completed,
+    View::Resolvers,
+    View::Settings,
+];
+
+/// Observer OS application state, shared by the live GUI and screenshot shell.
+pub struct ObserverApp {
+    snapshot: UiSnapshot,
+    view: View,
+    drawer_open: bool,
+    selected_download: Option<DownloadId>,
+    coordinator: Option<CoordinatorHandle>,
+    live: bool,
+    add_links_text: String,
+    focus_add_links: bool,
+    password_inputs: HashMap<PackageId, String>,
+    proxy_input: String,
+    export_path: String,
+    speed_limit_kbps: u32,
+}
+
+impl ObserverApp {
+    /// Builds a read-only app populated from a deterministic fixture.
+    pub fn from_fixture(state: &str) -> Self {
+        let fixture = crate::fixtures::fixture_for_state(state);
+        let speed_limit_kbps = fixture
+            .snapshot
+            .settings
+            .global_speed_limit_bps
+            .map(|bps| (bps / 1024) as u32)
+            .unwrap_or(0);
+        let export_path = fixture
+            .snapshot
+            .paths
+            .data_dir
+            .join("observerdl-session.log")
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            snapshot: fixture.snapshot,
+            view: fixture.view,
+            drawer_open: fixture.drawer_open,
+            selected_download: fixture.selected_download,
+            coordinator: None,
+            live: false,
+            add_links_text: String::new(),
+            focus_add_links: false,
+            password_inputs: HashMap::new(),
+            proxy_input: String::new(),
+            export_path,
+            speed_limit_kbps,
+        }
+    }
+
+    /// Builds the live app bound to a running coordinator.
+    pub fn live(coordinator: CoordinatorHandle, initial_snapshot: UiSnapshot) -> Self {
+        let speed_limit_kbps = initial_snapshot
+            .settings
+            .global_speed_limit_bps
+            .map(|bps| (bps / 1024) as u32)
+            .unwrap_or(0);
+        let export_path = initial_snapshot
+            .paths
+            .data_dir
+            .join("observerdl-session.log")
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            snapshot: initial_snapshot,
+            view: View::Grabber,
+            drawer_open: false,
+            selected_download: None,
+            coordinator: Some(coordinator),
+            live: true,
+            add_links_text: String::new(),
+            focus_add_links: false,
+            password_inputs: HashMap::new(),
+            proxy_input: String::new(),
+            export_path,
+            speed_limit_kbps,
+        }
+    }
+
+    /// Human-readable view name, useful for tests and diagnostics.
+    pub fn current_view(&self) -> View {
+        self.view
+    }
+
+    /// Whether the bottom detail drawer is open.
+    pub fn drawer_is_open(&self) -> bool {
+        self.drawer_open
+    }
+
+    fn dispatch(&mut self, command: UiCommand) {
+        if !self.live {
+            return;
+        }
+        if let Some(coordinator) = self.coordinator.as_ref() {
+            coordinator.send(command);
+        }
+    }
+
+    fn sync_speed_input(&mut self) {
+        let desired = self
+            .snapshot
+            .settings
+            .global_speed_limit_bps
+            .map(|bps| (bps / 1024) as u32)
+            .unwrap_or(0);
+        if self.speed_limit_kbps != desired {
+            self.speed_limit_kbps = desired;
+        }
+    }
+
+    fn submit_settings(&mut self, next: Settings) {
+        self.snapshot.settings = next.clone();
+        self.speed_limit_kbps = next
+            .global_speed_limit_bps
+            .map(|bps| (bps / 1024) as u32)
+            .unwrap_or(0);
+        self.dispatch(UiCommand::UpdateSettings(next));
+    }
+
+    /// Renders a full Observer OS frame. Public so the screenshot harness can
+    /// drive the exact same UI without a coordinator or tray.
+    pub fn draw(&mut self, ctx: &egui::Context) {
+        self.sync_speed_input();
+
+        egui::TopBottomPanel::top("observer-top-strip")
+            .exact_height(44.0)
+            .frame(theme::top_strip_frame())
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    theme::logo(ui, 26.0);
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("ObserverDL")
+                            .font(theme::display(19.0))
+                            .color(BONE_100),
+                    );
+                    ui.label(
+                        RichText::new("OBSERVER OS")
+                            .font(theme::mono(8.5))
+                            .color(BONE_500),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        theme::status_pill(
+                            ui,
+                            &format!("{} ACTIVE", format_speed(self.snapshot.aggregate_speed_bps)),
+                            if self.snapshot.aggregate_speed_bps > 0 {
+                                SODIUM
+                            } else {
+                                BONE_500
+                            },
+                            BONE_300,
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                self.view.number(),
+                                self.view.title().to_ascii_uppercase()
+                            ))
+                            .font(theme::mono(9.0))
+                            .color(BONE_500),
+                        );
+                    });
+                });
+            });
+
+        self.draw_footer(ctx);
+
+        if self.drawer_open {
+            self.draw_drawer(ctx);
+        }
+
+        egui::SidePanel::left("observer-rail")
+            .resizable(false)
+            .exact_width(248.0)
+            .frame(theme::rail_frame())
+            .show(ctx, |ui| {
+                self.draw_rail(ui);
+            });
+
+        egui::CentralPanel::default()
+            .frame(theme::central_frame())
+            .show(ctx, |ui| match self.view {
+                View::Grabber => self.draw_grabber(ui),
+                View::Downloads => self.draw_downloads(ui),
+                View::Completed => self.draw_completed(ui),
+                View::Resolvers => self.draw_resolvers(ui),
+                View::Settings => self.draw_settings(ui),
+            });
+
+        self.draw_toasts(ctx);
+    }
+
+    fn draw_footer(&mut self, ctx: &egui::Context) {
+        let engine = self.snapshot.engine_state;
+        let engine_color = match engine {
+            EngineState::Idle => BONE_500,
+            EngineState::Active => VERDIGRIS,
+            EngineState::Paused => SODIUM,
+            EngineState::QuotaPaused => SODIUM,
+        };
+        let bundle = self.snapshot.registry.bundle_version.clone();
+        let speed = format_speed(self.snapshot.aggregate_speed_bps);
+        let clipboard_on = self.snapshot.settings.clipboard_watch;
+        let proxy_active = !self.snapshot.settings.encrypted_proxies.is_empty()
+            || !self.snapshot.proxies.is_empty();
+        let mut toggle_clipboard = false;
+        let mut toggle_drawer = false;
+
+        egui::TopBottomPanel::bottom("observer-footer")
+            .exact_height(28.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(PAPER)
+                    .inner_margin(egui::Margin::symmetric(14, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let text = |s: &str| RichText::new(s).font(theme::mono(8.5)).color(INK_900);
+                    ui.label(
+                        RichText::new("●")
+                            .font(theme::mono(8.0))
+                            .color(engine_color),
+                    );
+                    ui.label(text(&format!("ENGINE {}", engine.label())));
+                    ui.label(text("|"));
+                    ui.label(text(&format!("SPEED {speed}")));
+                    ui.label(text("|"));
+                    if proxy_active {
+                        ui.label(text(&format!(
+                            "PROXY POOL {}/{} HEALTHY",
+                            self.snapshot.proxies_healthy,
+                            self.snapshot
+                                .proxies
+                                .len()
+                                .max(self.snapshot.settings.encrypted_proxies.len())
+                        )));
+                    } else {
+                        ui.label(text("PROXY POOL OFF"));
+                    }
+                    ui.label(text("|"));
+                    ui.label(text(&format!("BUNDLE {bundle}")));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if footer_button(
+                            ui,
+                            if self.drawer_open {
+                                "HIDE DRAWER"
+                            } else {
+                                "DRAWER"
+                            },
+                        ) {
+                            toggle_drawer = true;
+                        }
+                        ui.label(text("|"));
+                        if footer_button(
+                            ui,
+                            if clipboard_on {
+                                "CLIPBOARD WATCH ON"
+                            } else {
+                                "CLIPBOARD WATCH OFF"
+                            },
+                        ) {
+                            toggle_clipboard = true;
+                        }
+                    });
+                });
+            });
+
+        if toggle_clipboard {
+            let mut next = self.snapshot.settings.clone();
+            next.clipboard_watch = !next.clipboard_watch;
+            self.submit_settings(next);
+        }
+        if toggle_drawer {
+            self.drawer_open = !self.drawer_open;
+        }
+    }
+
+    fn draw_rail(&mut self, ui: &mut Ui) {
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            theme::logo(ui, 34.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("ObserverDL")
+                        .font(theme::display(20.0))
+                        .color(BONE_100),
+                );
+                ui.label(
+                    RichText::new("OBSERVATION DECK")
+                        .font(theme::mono(7.5))
+                        .color(BONE_500),
+                );
+            });
+        });
+        ui.add_space(14.0);
+        theme::hairline(ui);
+        ui.add_space(12.0);
+
+        if theme::button(ui, "+  ADD LINKS", ButtonKind::Primary, true).clicked() {
+            self.view = View::Grabber;
+            self.focus_add_links = true;
+        }
+        ui.add_space(12.0);
+
+        let counts = [
+            self.snapshot.grabber_count(),
+            self.snapshot.downloads_count(),
+            self.snapshot.completed_count(),
+            0,
+            0,
+        ];
+        for (index, view) in VIEWS.into_iter().enumerate() {
+            if nav_row(
+                ui,
+                view.number(),
+                view.title(),
+                counts[index],
+                self.view == view,
+            )
+            .clicked()
+            {
+                self.view = view;
+            }
+            ui.add_space(3.0);
+        }
+
+        ui.add_space(8.0);
+        theme::hairline(ui);
+        ui.add_space(10.0);
+
+        ui.label(
+            RichText::new("AGGREGATE SPEED")
+                .font(theme::mono(8.0))
+                .color(BONE_500),
+        );
+        ui.label(
+            RichText::new(format_speed(self.snapshot.aggregate_speed_bps))
+                .font(theme::display(26.0))
+                .color(SODIUM),
+        );
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            if theme::button(ui, "Pause All", ButtonKind::Secondary, true).clicked() {
+                self.dispatch(UiCommand::PauseAll);
+            }
+            if theme::button(ui, "Resume All", ButtonKind::Secondary, true).clicked() {
+                self.dispatch(UiCommand::ResumeAll);
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("GLOBAL SPEED LIMIT (KB/s)")
+                .font(theme::mono(8.0))
+                .color(BONE_500),
+        );
+        ui.horizontal(|ui| {
+            let before = self.speed_limit_kbps;
+            let response = ui.add(
+                egui::DragValue::new(&mut self.speed_limit_kbps)
+                    .speed(128.0)
+                    .range(0..=2_000_000)
+                    .suffix(" KB/s"),
+            );
+            if self.speed_limit_kbps != before || response.changed() {
+                let bps =
+                    (self.speed_limit_kbps > 0).then_some(u64::from(self.speed_limit_kbps) * 1024);
+                self.snapshot.settings.global_speed_limit_bps = bps;
+                self.dispatch(UiCommand::SetSpeedLimit(bps));
+            }
+            if self.speed_limit_kbps == 0 {
+                ui.label(
+                    RichText::new("UNLIMITED")
+                        .font(theme::mono(8.0))
+                        .color(VERDIGRIS),
+                );
+            }
+        });
+
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new(format!("BUNDLE {}", self.snapshot.registry.bundle_version))
+                    .font(theme::mono(8.0))
+                    .color(BONE_500),
+            );
+            ui.label(
+                RichText::new(if self.snapshot.paths.is_portable {
+                    "PORTABLE MODE"
+                } else {
+                    "INSTALLED MODE"
+                })
+                .font(theme::mono(8.0))
+                .color(BONE_500),
+            );
+            ui.add_space(6.0);
+            theme::rainbow_rule(ui);
+            ui.add_space(8.0);
+        });
+    }
+
+    fn draw_grabber(&mut self, ui: &mut Ui) {
+        let grabber = self
+            .snapshot
+            .grabber_packages()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let total_files: usize = grabber.iter().map(|p| p.downloads.len()).sum();
+        let total_bytes: u64 = grabber.iter().map(PackageView::total_bytes).sum();
+
+        egui::ScrollArea::vertical()
+            .id_salt("grabber-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(12.0);
+                theme::section_header(
+                    ui,
+                    View::Grabber.number(),
+                    View::Grabber.title(),
+                    &format!("{} package(s) awaiting start", grabber.len()),
+                );
+                ui.add_space(12.0);
+
+                theme::card_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new("PASTE LINKS")
+                            .font(theme::mono(9.0))
+                            .color(SODIUM),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Paste one or many http:// or https:// links. Resolver handling stays local until you press Stage Links.",
+                        )
+                        .font(theme::ui_font(11.5))
+                        .color(BONE_300),
+                    );
+                    ui.add_space(4.0);
+                    let edit = TextEdit::multiline(&mut self.add_links_text)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("https://mega.nz/folder/...   https://www.mediafire.com/file/...   https://example.test/archive.zip");
+                    let response = ui.add(edit);
+                    if self.focus_add_links {
+                        response.request_focus();
+                        self.focus_add_links = false;
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let text = self.add_links_text.trim().to_string();
+                        let enabled = !text.is_empty();
+                        if theme::button(ui, "Stage Links", ButtonKind::Primary, enabled).clicked()
+                        {
+                            self.dispatch(UiCommand::AddLinks(text));
+                            self.add_links_text.clear();
+                            self.view = View::Grabber;
+                        }
+                        if theme::button(
+                            ui,
+                            "Stage All Grabbed",
+                            ButtonKind::Secondary,
+                            !grabber.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            self.dispatch(UiCommand::StartAllGrabbed);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("CLIPBOARD WATCH IS OPT-IN IN SETTINGS")
+                                    .font(theme::mono(8.0))
+                                    .color(BONE_500),
+                            );
+                        });
+                    });
+                });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    theme::stat_cell(ui, "PACKAGES", &grabber.len().to_string(), BONE_100);
+                    ui.add_space(28.0);
+                    theme::stat_cell(ui, "FILES", &total_files.to_string(), BONE_100);
+                    ui.add_space(28.0);
+                    theme::stat_cell(ui, "TOTAL SIZE", &format_bytes(total_bytes), SODIUM);
+                    ui.add_space(28.0);
+                    theme::stat_cell(
+                        ui,
+                        "MEDIA TOOLS",
+                        if self.snapshot.tools.has_ytdlp() {
+                            "READY"
+                        } else {
+                            "NEEDED"
+                        },
+                        if self.snapshot.tools.has_ytdlp() {
+                            VERDIGRIS
+                        } else {
+                            SODIUM
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::button(ui, "Install Media Tools", ButtonKind::Secondary, true)
+                            .clicked()
+                        {
+                            self.dispatch(UiCommand::InstallMediaTools);
+                        }
+                    });
+                });
+
+                ui.add_space(12.0);
+                if grabber.is_empty() {
+                    empty_state(
+                        ui,
+                        "NO LINKS IN GRABBER",
+                        "Paste a Mega folder, hoster link, video URL, or direct file link above. Staged links appear here grouped as packages.",
+                    );
+                    return;
+                }
+
+                for package in grabber {
+                    self.draw_grabber_package(ui, &package);
+                    ui.add_space(12.0);
+                }
+            });
+    }
+
+    fn draw_grabber_package(&mut self, ui: &mut Ui, package: &PackageView) {
+        let missing_ytdlp = package
+            .downloads
+            .iter()
+            .any(|d| d.backend == BackendKind::YtDlp)
+            && !self.snapshot.tools.has_ytdlp();
+        theme::card_frame().show(ui, |ui| {
+            let badge_color = badge_color(package.badge);
+            ui.horizontal(|ui| {
+                tag(
+                    ui,
+                    92.0,
+                    20.0,
+                    package.source.label(),
+                    INK_950,
+                    SODIUM,
+                    SODIUM,
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(&package.name)
+                        .font(theme::display(18.0))
+                        .color(BONE_100),
+                );
+                theme::status_pill(ui, package.badge.label(), badge_color, badge_color);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::small(ui, "REMOVE").clicked() {
+                        self.dispatch(UiCommand::RemovePackage(package.id));
+                    }
+                    let can_start = package
+                        .downloads
+                        .iter()
+                        .any(|d| d.state == DownloadState::Grabbed)
+                        && !missing_ytdlp;
+                    if theme::button(ui, "Start Download", ButtonKind::Primary, can_start).clicked()
+                    {
+                        self.dispatch(UiCommand::StartPackage(package.id));
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} file(s)  ·  {}  ·  {}",
+                    package.downloads.len(),
+                    format_bytes(package.total_bytes()),
+                    package.dest_dir.display()
+                ))
+                .font(theme::mono(9.0))
+                .color(BONE_500),
+            );
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                if theme::small(ui, "CHOOSE FOLDER").clicked() {
+                    if let Some(picked) = rfd::FileDialog::new()
+                        .set_directory(&package.dest_dir)
+                        .pick_folder()
+                    {
+                        self.dispatch(UiCommand::UpdatePackage {
+                            package_id: package.id,
+                            dest_dir: picked,
+                            auto_extract: package.auto_extract,
+                        });
+                    }
+                }
+                let mut auto_extract = package.auto_extract;
+                if ui
+                    .checkbox(
+                        &mut auto_extract,
+                        RichText::new("Auto-extract archives").font(theme::ui_font(11.0)),
+                    )
+                    .changed()
+                {
+                    self.dispatch(UiCommand::UpdatePackage {
+                        package_id: package.id,
+                        dest_dir: package.dest_dir.clone(),
+                        auto_extract,
+                    });
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("DESTINATION · {}", package.dest_dir.display()))
+                            .font(theme::mono(8.0))
+                            .color(BONE_500),
+                    );
+                });
+            });
+
+            if missing_ytdlp {
+                ui.add_space(8.0);
+                theme::inset_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Media tools needed for video links")
+                                .font(theme::ui_font(11.5))
+                                .color(SODIUM),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::small(ui, "INSTALL MEDIA TOOLS").clicked() {
+                                self.dispatch(UiCommand::InstallMediaTools);
+                            }
+                        });
+                    });
+                });
+            }
+
+            let quality = package
+                .downloads
+                .iter()
+                .find(|d| d.backend == BackendKind::YtDlp)
+                .map(|d| d.preset);
+            if let Some(quality) = quality {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("VIDEO QUALITY")
+                            .font(theme::mono(8.5))
+                            .color(BONE_500),
+                    );
+                    for (preset, label) in [
+                        (YtDlpPreset::Best, "Best"),
+                        (YtDlpPreset::P1080, "1080p"),
+                        (YtDlpPreset::P720, "720p"),
+                        (YtDlpPreset::Audio, "Audio only"),
+                    ] {
+                        if theme::chip(ui, label, quality == preset).clicked() {
+                            if let Some(download) = package
+                                .downloads
+                                .iter()
+                                .find(|d| d.backend == BackendKind::YtDlp)
+                            {
+                                self.dispatch(UiCommand::SetPreset {
+                                    download_id: download.id,
+                                    preset,
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+            theme::hairline(ui);
+            ui.add_space(6.0);
+
+            if package.source == SourceKind::MegaFolder
+                || package
+                    .downloads
+                    .iter()
+                    .any(|d| d.filename.contains('/') || d.filename.contains('\\'))
+            {
+                let mut root = DirNode::default();
+                for download in &package.downloads {
+                    root.insert(download);
+                }
+                root.render(self, ui, package.id, 0);
+            } else {
+                for download in &package.downloads {
+                    self.draw_grabber_file(ui, download, package.id, 0);
+                }
+            }
+        });
+    }
+
+    fn draw_grabber_file(
+        &mut self,
+        ui: &mut Ui,
+        download: &DownloadView,
+        package_id: PackageId,
+        depth: usize,
+    ) {
+        ui.horizontal(|ui| {
+            ui.add_space(depth as f32 * 14.0 + 6.0);
+            ui.label(RichText::new("FILE").font(theme::mono(7.5)).color(BONE_500));
+            ui.label(
+                RichText::new(&download.filename)
+                    .font(theme::mono(10.0))
+                    .color(BONE_100),
+            );
+            if download.backend == BackendKind::YtDlp {
+                ui.label(
+                    RichText::new(format!("[{}]", download.preset.as_str()))
+                        .font(theme::mono(8.0))
+                        .color(SODIUM),
+                );
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(depth as f32 * 14.0 + 6.0);
+            ui.label(
+                RichText::new(format!(
+                    "{}  ·  {}",
+                    download
+                        .total_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "Size unknown".into()),
+                    download.status_text()
+                ))
+                .font(theme::mono(8.5))
+                .color(BONE_500),
+            );
+            let color = badge_color(download.badge);
+            if !download.badge.label().is_empty() {
+                tag(
+                    ui,
+                    78.0,
+                    17.0,
+                    download.badge.label(),
+                    color,
+                    INK_850,
+                    alpha(color, 90),
+                );
+            }
+        });
+        let _ = package_id;
+        ui.add_space(3.0);
+    }
+
+    fn draw_downloads(&mut self, ui: &mut Ui) {
+        let packages = self
+            .snapshot
+            .download_packages()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let active_files: usize = packages
+            .iter()
+            .flat_map(|p| p.downloads.iter())
+            .filter(|d| d.is_active())
+            .count();
+        let total_speed: u64 = packages.iter().map(PackageView::bytes_per_sec).sum();
+
+        egui::ScrollArea::vertical()
+            .id_salt("downloads-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(12.0);
+                theme::section_header(
+                    ui,
+                    View::Downloads.number(),
+                    View::Downloads.title(),
+                    &format!("{} active package(s)", packages.len()),
+                );
+                ui.add_space(12.0);
+
+                ui.horizontal(|ui| {
+                    theme::stat_cell(ui, "ACTIVE FILES", &active_files.to_string(), BONE_100);
+                    ui.add_space(28.0);
+                    theme::stat_cell(ui, "AGGREGATE SPEED", &format_speed(total_speed), SODIUM);
+                    ui.add_space(28.0);
+                    theme::stat_cell(ui, "ENGINE", self.snapshot.engine_state.label(), VERDIGRIS);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::button(ui, "Pause All", ButtonKind::Secondary, true).clicked() {
+                            self.dispatch(UiCommand::PauseAll);
+                        }
+                        if theme::button(ui, "Resume All", ButtonKind::Secondary, true).clicked() {
+                            self.dispatch(UiCommand::ResumeAll);
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+
+                if packages.is_empty() {
+                    empty_state(
+                        ui,
+                        "NOTHING DOWNLOADING",
+                        "Start a package from the Grabber and its live segmented activity appears here.",
+                    );
+                    return;
+                }
+
+                for package in packages {
+                    self.draw_download_package(ui, &package);
+                    ui.add_space(12.0);
+                }
+            });
+    }
+
+    fn draw_download_package(&mut self, ui: &mut Ui, package: &PackageView) {
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                tag(
+                    ui,
+                    92.0,
+                    20.0,
+                    package.source.label(),
+                    INK_950,
+                    SODIUM,
+                    SODIUM,
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(&package.name)
+                        .font(theme::display(18.0))
+                        .color(BONE_100),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::small(ui, "OPEN FOLDER").clicked() {
+                        if let Err(err) = crate::shell::open_folder(&package.dest_dir) {
+                            eprintln!("{err:#}");
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} / {}  ·  {}  ·  {}",
+                        format_bytes(package.downloaded_bytes()),
+                        format_bytes(package.total_bytes()),
+                        format_speed(package.bytes_per_sec()),
+                        package.dest_dir.display()
+                    ))
+                    .font(theme::mono(9.0))
+                    .color(BONE_300),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.0}%", package.progress_fraction() * 100.0))
+                            .font(theme::mono(10.0))
+                            .color(SODIUM),
+                    );
+                });
+            });
+            let width = (ui.available_width() - 2.0).max(80.0);
+            theme::segmented_bar(ui, width, package.progress_fraction(), SODIUM);
+            ui.add_space(6.0);
+
+            if let Some(note) = &package.extraction_note {
+                ui.label(
+                    RichText::new(format!("ARCHIVE · {note}"))
+                        .font(theme::mono(8.5))
+                        .color(VERDIGRIS),
+                );
+                ui.add_space(4.0);
+            }
+
+            for download in &package.downloads {
+                self.draw_download_row(ui, download, package);
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    fn draw_download_row(&mut self, ui: &mut Ui, download: &DownloadView, package: &PackageView) {
+        let selected = self.selected_download == Some(download.id);
+        let state_color = state_color(download.state);
+        theme::inset_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if selected {
+                    ui.label(RichText::new("▸").font(theme::mono(10.0)).color(SODIUM));
+                }
+                ui.label(
+                    RichText::new(&download.filename)
+                        .font(theme::mono(10.0))
+                        .color(BONE_100),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    theme::status_pill(
+                        ui,
+                        &download.state.as_str().to_ascii_uppercase(),
+                        state_color,
+                        state_color,
+                    );
+                });
+            });
+            ui.add_space(3.0);
+
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() * 0.46).max(120.0);
+                theme::segmented_bar(ui, width, download.progress_fraction(), state_color);
+                ui.add_space(8.0);
+                let eta = download
+                    .eta_seconds()
+                    .map(format_eta)
+                    .unwrap_or_else(|| "--:--".to_string());
+                ui.label(
+                    RichText::new(format!(
+                        "{} / {}  ·  {}  ·  ETA {}",
+                        format_bytes(download.downloaded_bytes),
+                        download
+                            .total_bytes
+                            .map(format_bytes)
+                            .unwrap_or_else(|| "?".into()),
+                        format_speed(download.bytes_per_sec),
+                        eta
+                    ))
+                    .font(theme::mono(8.5))
+                    .color(BONE_300),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::small(ui, "INSPECT").clicked() {
+                        self.selected_download = Some(download.id);
+                        self.drawer_open = true;
+                    }
+                    if download.is_active() && theme::small(ui, "PAUSE").clicked() {
+                        self.dispatch(UiCommand::PauseDownload(download.id));
+                    }
+                    if matches!(
+                        download.state,
+                        DownloadState::Paused | DownloadState::PausedQuota | DownloadState::Failed
+                    ) && theme::small(ui, "RESUME").clicked()
+                    {
+                        self.dispatch(UiCommand::ResumeDownload(download.id));
+                    }
+                    if theme::small(ui, "REMOVE").clicked() {
+                        self.dispatch(UiCommand::RemoveDownload(download.id));
+                    }
+                });
+            });
+
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(download.status_text())
+                    .font(theme::ui_font(11.0))
+                    .color(state_color),
+            );
+
+            if download.state == DownloadState::PasswordNeeded {
+                ui.add_space(6.0);
+                let mut input = self.password_inputs.remove(&package.id).unwrap_or_default();
+                let mut submitted: Option<String> = None;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("ARCHIVE PASSWORD")
+                            .font(theme::mono(8.5))
+                            .color(SODIUM),
+                    );
+                    ui.add(
+                        TextEdit::singleline(&mut input)
+                            .password(true)
+                            .desired_width(220.0)
+                            .hint_text("Enter password (kept in memory only)"),
+                    );
+                    let can_submit = !input.is_empty();
+                    if theme::button(ui, "Unlock", ButtonKind::Primary, can_submit).clicked() {
+                        submitted = Some(std::mem::take(&mut input));
+                    }
+                });
+                if let Some(password) = submitted {
+                    self.dispatch(UiCommand::SubmitArchivePassword {
+                        package_id: package.id,
+                        password,
+                    });
+                } else if !input.is_empty() {
+                    self.password_inputs.insert(package.id, input);
+                }
+            }
+        });
+    }
+
+    fn draw_completed(&mut self, ui: &mut Ui) {
+        let packages = self
+            .snapshot
+            .completed_packages()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let completed_files: usize = packages.iter().map(|p| p.downloads.len()).sum();
+        let total_bytes: u64 = packages.iter().map(PackageView::total_bytes).sum();
+
+        egui::ScrollArea::vertical()
+            .id_salt("completed-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(12.0);
+                theme::section_header(
+                    ui,
+                    View::Completed.number(),
+                    View::Completed.title(),
+                    &format!("{} finished package(s)", packages.len()),
+                );
+                ui.add_space(12.0);
+
+                ui.horizontal(|ui| {
+                    theme::stat_cell(ui, "PACKAGES", &packages.len().to_string(), VERDIGRIS);
+                    ui.add_space(28.0);
+                    theme::stat_cell(ui, "FILES", &completed_files.to_string(), BONE_100);
+                    ui.add_space(28.0);
+                    theme::stat_cell(ui, "SIZE", &format_bytes(total_bytes), BONE_100);
+                });
+                ui.add_space(12.0);
+
+                if packages.is_empty() {
+                    empty_state(
+                        ui,
+                        "NO COMPLETED PACKAGES YET",
+                        "Finished downloads and their extraction results arrive here.",
+                    );
+                    return;
+                }
+
+                for package in packages {
+                    let extraction = package.extraction_note.clone();
+                    theme::card_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            theme::status_pill(ui, "COMPLETED", VERDIGRIS, VERDIGRIS);
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(&package.name)
+                                    .font(theme::display(18.0))
+                                    .color(BONE_100),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::small(ui, "REMOVE FROM HISTORY").clicked() {
+                                    self.dispatch(UiCommand::RemovePackage(package.id));
+                                }
+                                if theme::small(ui, "OPEN FOLDER").clicked() {
+                                    if let Err(err) = crate::shell::open_folder(&package.dest_dir) {
+                                        eprintln!("{err:#}");
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  ·  {}  ·  {}",
+                                package.source.label(),
+                                format_bytes(package.total_bytes()),
+                                package.dest_dir.display()
+                            ))
+                            .font(theme::mono(9.0))
+                            .color(BONE_500),
+                        );
+                        if let Some(note) = &extraction {
+                            ui.label(
+                                RichText::new(note)
+                                    .font(theme::ui_font(11.0))
+                                    .color(VERDIGRIS),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        for download in &package.downloads {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("✓").font(theme::mono(10.0)).color(VERDIGRIS),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::small(ui, "REVEAL FILE").clicked() {
+                                        match resolve_safe_child_path(
+                                            &package.dest_dir,
+                                            &download.filename,
+                                        ) {
+                                            Ok(path) => {
+                                                if let Err(err) = crate::shell::reveal_file(&path) {
+                                                    eprintln!("{err:#}");
+                                                }
+                                            }
+                                            Err(err) => eprintln!("{err:#}"),
+                                        }
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}  ·  {}",
+                                            format_bytes(
+                                                download
+                                                    .total_bytes
+                                                    .unwrap_or(download.downloaded_bytes)
+                                            ),
+                                            download.filename
+                                        ))
+                                        .font(theme::mono(8.0))
+                                        .color(BONE_500),
+                                    );
+                                });
+                            });
+                        }
+                    });
+                    ui.add_space(12.0);
+                }
+            });
+    }
+
+    fn draw_resolvers(&mut self, ui: &mut Ui) {
+        let registry = self.snapshot.registry.clone();
+        let tools = self.snapshot.tools.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("resolvers-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(12.0);
+                theme::section_header(
+                    ui,
+                    View::Resolvers.number(),
+                    View::Resolvers.title(),
+                    "signed Lua hosts & on-demand media tools",
+                );
+                ui.add_space(12.0);
+
+                theme::card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("RESOLVER BUNDLE")
+                                    .font(theme::mono(8.5))
+                                    .color(BONE_500),
+                            );
+                            ui.label(
+                                RichText::new(&registry.bundle_version)
+                                    .font(theme::display(24.0))
+                                    .color(SODIUM),
+                            );
+                        });
+                        ui.add_space(14.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} LUA RESOLVER(S) LOADED",
+                                    registry.entries.len()
+                                ))
+                                .font(theme::mono(9.0))
+                                .color(BONE_100),
+                            );
+                            ui.label(
+                                RichText::new(registry.key_note())
+                                    .font(theme::mono(8.0))
+                                    .color(if registry.signing_key_provisioned {
+                                        VERDIGRIS
+                                    } else {
+                                        BONE_500
+                                    }),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::button(ui, "Check for Updates", ButtonKind::Primary, true)
+                                .clicked()
+                            {
+                                self.dispatch(UiCommand::CheckResolverUpdates);
+                            }
+                        });
+                    });
+                    if let Some(note) = &registry.update_note {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(note)
+                                .font(theme::ui_font(11.0))
+                                .color(BONE_300),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Offline embedded baseline works immediately. Signed bundle updates are fetched from GitHub Releases only when you press Check for Updates.",
+                        )
+                        .font(theme::ui_font(10.5))
+                        .color(BONE_500),
+                    );
+                });
+
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("LOADED LUA RESOLVERS")
+                        .font(theme::mono(9.0))
+                        .color(SODIUM),
+                );
+                ui.add_space(4.0);
+                theme::card_frame().show(ui, |ui| {
+                    for (index, entry) in registry.entries.iter().enumerate() {
+                        if index > 0 {
+                            theme::hairline(ui);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{:02}", index + 1))
+                                    .font(theme::mono(8.5))
+                                    .color(BONE_500),
+                            );
+                            ui.label(
+                                RichText::new(&entry.id)
+                                    .font(theme::mono(10.5))
+                                    .color(BONE_100),
+                            );
+                            ui.label(
+                                RichText::new(format!("v{}", entry.version))
+                                    .font(theme::mono(8.5))
+                                    .color(SODIUM),
+                            );
+                            tag(
+                                ui,
+                                70.0,
+                                18.0,
+                                &entry.source.to_ascii_uppercase(),
+                                BONE_300,
+                                INK_850,
+                                bone(40),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(entry.domains.join(", "))
+                                        .font(theme::mono(8.0))
+                                        .color(BONE_500),
+                                );
+                            });
+                        });
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("MEDIA TOOLS")
+                        .font(theme::mono(9.0))
+                        .color(SODIUM),
+                );
+                ui.add_space(4.0);
+                theme::card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            tool_row(ui, "yt-dlp", &tools.yt_dlp.summary(), tools.yt_dlp.available);
+                            tool_row(
+                                ui,
+                                "ffmpeg (LGPL)",
+                                &tools.ffmpeg.summary(),
+                                tools.ffmpeg.available,
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::button(ui, "Install Media Tools", ButtonKind::Primary, true)
+                                .clicked()
+                            {
+                                self.dispatch(UiCommand::InstallMediaTools);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "yt-dlp is fetched from its pinned release and ffmpeg from an LGPL build; both are SHA-256 verified before install.",
+                        )
+                        .font(theme::ui_font(10.5))
+                        .color(BONE_500),
+                    );
+                });
+            });
+    }
+
+    fn draw_settings(&mut self, ui: &mut Ui) {
+        let current = self.snapshot.settings.clone();
+        let proxies = self.snapshot.proxies.clone();
+        let paths = self.snapshot.paths.clone();
+        let mut next = current.clone();
+        let mut changed = false;
+        let mut add_proxy = false;
+        let mut remove_proxy: Option<usize> = None;
+        let mut clear_proxies = false;
+        let mut pick_dir = false;
+        let mut open_config = false;
+        let mut open_data = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt("settings-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(12.0);
+                theme::section_header(
+                    ui,
+                    View::Settings.number(),
+                    View::Settings.title(),
+                    "local-first defaults · secrets protected by Windows DPAPI",
+                );
+                ui.add_space(12.0);
+
+                settings_section(ui, "GENERAL", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Default download folder")
+                                .font(theme::ui_font(11.5))
+                                .color(BONE_300),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::small(ui, "CHOOSE").clicked() {
+                                pick_dir = true;
+                            }
+                            ui.label(
+                                RichText::new(next.default_download_dir.display().to_string())
+                                    .font(theme::mono(8.5))
+                                    .color(BONE_100),
+                            );
+                        });
+                    });
+                    theme::hairline(ui);
+                    if setting_drag_u32(
+                        ui,
+                        "Connections per file",
+                        &mut next.max_connections_per_file,
+                        1..=32,
+                    ) {
+                        changed = true;
+                    }
+                    theme::hairline(ui);
+                    let mut split_mib = (next.min_split_bytes / (1024 * 1024)).max(1);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Minimum split size (MiB)")
+                                .font(theme::ui_font(11.5))
+                                .color(BONE_300),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(egui::DragValue::new(&mut split_mib).speed(1).range(1..=4096))
+                                .changed()
+                            {
+                                next.min_split_bytes = split_mib * 1024 * 1024;
+                                changed = true;
+                            }
+                        });
+                    });
+                    theme::hairline(ui);
+                    let mut limit_kbps = next
+                        .global_speed_limit_bps
+                        .map(|bps| (bps / 1024) as u32)
+                        .unwrap_or(0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Global speed limit (KB/s, 0 = unlimited)")
+                                .font(theme::ui_font(11.5))
+                                .color(BONE_300),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut limit_kbps)
+                                        .speed(128)
+                                        .range(0..=2_000_000),
+                                )
+                                .changed()
+                            {
+                                next.global_speed_limit_bps =
+                                    (limit_kbps > 0).then_some(u64::from(limit_kbps) * 1024);
+                                changed = true;
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(12.0);
+                settings_section(ui, "ARCHIVES", |ui| {
+                    if ui
+                        .checkbox(
+                            &mut next.auto_extract_archives,
+                            RichText::new(
+                                "Auto-extract archives after all package files complete",
+                            )
+                            .font(theme::ui_font(11.5)),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut next.delete_archives_after_extract,
+                            RichText::new("Delete archive files only after verified extraction")
+                                .font(theme::ui_font(11.5)),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.label(
+                        RichText::new("Encrypted archives never delete source parts; passwords stay in memory for one attempt.")
+                            .font(theme::mono(8.0))
+                            .color(BONE_500),
+                    );
+                });
+
+                ui.add_space(12.0);
+                settings_section(ui, "PRIVACY", |ui| {
+                    if ui
+                        .checkbox(
+                            &mut next.auto_check_updates,
+                            RichText::new(
+                                "Automatically check for updates on launch (off by default)",
+                            )
+                            .font(theme::ui_font(11.5)),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut next.clipboard_watch,
+                            RichText::new(
+                                "Watch clipboard for http:// and https:// links (off by default)",
+                            )
+                            .font(theme::ui_font(11.5)),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.label(
+                        RichText::new("Launch performs zero outbound network requests unless you explicitly start a transfer or update check.")
+                            .font(theme::mono(8.0))
+                            .color(BONE_500),
+                    );
+                });
+
+                ui.add_space(12.0);
+                settings_section(ui, "PROXY POOL (DPAPI)", |ui| {
+                    if ui
+                        .checkbox(
+                            &mut next.proxy_pool_apply_to_http,
+                            RichText::new(
+                                "Also route general HTTP downloads through the proxy pool",
+                            )
+                            .font(theme::ui_font(11.5)),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{} healthy · Mega always uses the pool when configured",
+                            self.snapshot.proxies_healthy
+                        ))
+                        .font(theme::mono(8.5))
+                        .color(BONE_500),
+                    );
+                    ui.add_space(4.0);
+                    for (index, proxy) in proxies.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{:02}  {proxy}", index + 1))
+                                    .font(theme::mono(9.0))
+                                    .color(BONE_100),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::small(ui, "REMOVE").clicked() {
+                                    remove_proxy = Some(index);
+                                }
+                            });
+                        });
+                    }
+                    if proxies.is_empty() {
+                        ui.label(
+                            RichText::new("No proxies configured")
+                                .font(theme::mono(9.0))
+                                .color(BONE_500),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.proxy_input)
+                                .desired_width(300.0)
+                                .hint_text("http://user:pass@host:port or socks5://..."),
+                        );
+                        if theme::button(
+                            ui,
+                            "Add Proxy",
+                            ButtonKind::Secondary,
+                            !self.proxy_input.trim().is_empty(),
+                        )
+                        .clicked()
+                        {
+                            add_proxy = true;
+                        }
+                        if theme::button(
+                            ui,
+                            "Clear Proxies",
+                            ButtonKind::Danger,
+                            !proxies.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            clear_proxies = true;
+                        }
+                    });
+                    ui.label(
+                        RichText::new("Proxy credentials are encrypted with Windows DPAPI before saving and shown only in redacted form.")
+                            .font(theme::mono(8.0))
+                            .color(BONE_500),
+                    );
+                });
+
+                ui.add_space(12.0);
+                settings_section(ui, "LOCAL DATA", |ui| {
+                    kv(ui, "Config", &paths.config_dir.display().to_string());
+                    kv(ui, "Data", &paths.data_dir.display().to_string());
+                    kv(ui, "Resolvers", &paths.resolvers_dir.display().to_string());
+                    kv(ui, "Tools", &paths.tools_dir.display().to_string());
+                    ui.horizontal(|ui| {
+                        if theme::small(ui, "OPEN CONFIG FOLDER").clicked() {
+                            open_config = true;
+                        }
+                        if theme::small(ui, "OPEN DATA FOLDER").clicked() {
+                            open_data = true;
+                        }
+                    });
+                });
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if theme::button(ui, "Save Settings", ButtonKind::Primary, true).clicked() {
+                        changed = true;
+                    }
+                    ui.label(
+                        RichText::new("Changes also save automatically when a field changes.")
+                            .font(theme::mono(8.0))
+                            .color(BONE_500),
+                    );
+                });
+            });
+
+        if pick_dir {
+            if let Some(picked) = rfd::FileDialog::new()
+                .set_directory(&next.default_download_dir)
+                .pick_folder()
+            {
+                next.default_download_dir = picked;
+                changed = true;
+            }
+        }
+        if add_proxy {
+            let raw = std::mem::take(&mut self.proxy_input);
+            self.dispatch(UiCommand::AddProxy(raw));
+        }
+        if let Some(index) = remove_proxy {
+            self.dispatch(UiCommand::RemoveProxy(index));
+        }
+        if clear_proxies {
+            self.dispatch(UiCommand::ClearProxies);
+        }
+        if open_config {
+            if let Err(err) = crate::shell::open_folder(&paths.config_dir) {
+                eprintln!("{err:#}");
+            }
+        }
+        if open_data {
+            if let Err(err) = crate::shell::open_folder(&paths.data_dir) {
+                eprintln!("{err:#}");
+            }
+        }
+        if changed {
+            if next.global_speed_limit_bps != current.global_speed_limit_bps {
+                self.dispatch(UiCommand::SetSpeedLimit(next.global_speed_limit_bps));
+            }
+            self.submit_settings(next);
+        }
+    }
+
+    fn draw_drawer(&mut self, ctx: &egui::Context) {
+        let download = self.selected_download.and_then(|id| {
+            self.snapshot
+                .packages
+                .iter()
+                .flat_map(|p| p.downloads.iter())
+                .find(|d| d.id == id)
+                .cloned()
+        });
+        let log = self.snapshot.log.clone();
+        let mut collapse = false;
+        let mut export = false;
+
+        egui::TopBottomPanel::bottom("observer-drawer")
+            .resizable(true)
+            .default_height(228.0)
+            .min_height(150.0)
+            .max_height(420.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(INK_900)
+                    .stroke(Stroke::new(1.0_f32, bone(35)))
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("OBSERVATION DRAWER")
+                            .font(theme::mono(9.0))
+                            .color(SODIUM),
+                    );
+                    if let Some(d) = &download {
+                        ui.label(
+                            RichText::new(format!("·  {}  ·  {}", d.filename, d.id))
+                                .font(theme::mono(9.0))
+                                .color(BONE_300),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("·  select Inspect on a download for its segment map")
+                                .font(theme::mono(8.5))
+                                .color(BONE_500),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::small(ui, "COLLAPSE").clicked() {
+                            collapse = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                theme::hairline(ui);
+                ui.add_space(6.0);
+                ui.columns(3, |columns| {
+                    columns[0].label(
+                        RichText::new("SEGMENT MAP")
+                            .font(theme::mono(8.0))
+                            .color(BONE_500),
+                    );
+                    match &download {
+                        Some(d) if !d.segments.is_empty() => {
+                            ScrollArea::vertical()
+                                .id_salt("drawer-segments")
+                                .max_height(150.0)
+                                .show(&mut columns[0], |ui| {
+                                    for segment in &d.segments {
+                                        segment_row(ui, segment);
+                                    }
+                                });
+                        }
+                        Some(d) => {
+                            columns[0].label(
+                                RichText::new(format!(
+                                    "{} bytes · {} segment(s) checkpointed",
+                                    d.downloaded_bytes,
+                                    d.segments.len()
+                                ))
+                                .font(theme::mono(8.5))
+                                .color(BONE_500),
+                            );
+                        }
+                        None => {
+                            columns[0].label(
+                                RichText::new("No file selected")
+                                    .font(theme::mono(8.5))
+                                    .color(BONE_500),
+                            );
+                        }
+                    }
+
+                    columns[1].label(
+                        RichText::new("RESOLVER / FILE DETAILS")
+                            .font(theme::mono(8.0))
+                            .color(BONE_500),
+                    );
+                    if let Some(d) = &download {
+                        kv(&mut columns[1], "Source", d.source.label());
+                        kv(&mut columns[1], "Backend", &format!("{:?}", d.backend));
+                        kv(
+                            &mut columns[1],
+                            "Badge",
+                            if d.badge.label().is_empty() {
+                                "—"
+                            } else {
+                                d.badge.label()
+                            },
+                        );
+                        kv(&mut columns[1], "Preset", d.preset.as_str());
+                        kv(&mut columns[1], "Status", &d.status_text());
+                        columns[1]
+                            .label(RichText::new(&d.url).font(theme::mono(8.0)).color(BONE_500));
+                    } else {
+                        columns[1].label(
+                            RichText::new("Select a download row to inspect resolver metadata.")
+                                .font(theme::mono(8.5))
+                                .color(BONE_500),
+                        );
+                    }
+
+                    columns[2].label(
+                        RichText::new("SESSION LOG")
+                            .font(theme::mono(8.0))
+                            .color(BONE_500),
+                    );
+                    ScrollArea::vertical()
+                        .id_salt("drawer-log")
+                        .max_height(112.0)
+                        .show(&mut columns[2], |ui| {
+                            for entry in &log {
+                                log_row(ui, entry);
+                            }
+                        });
+                    columns[2].horizontal(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.export_path)
+                                .desired_width(160.0)
+                                .font(theme::mono(8.0)),
+                        );
+                        if theme::small(ui, "EXPORT LOG").clicked() {
+                            export = true;
+                        }
+                    });
+                });
+            });
+
+        if export {
+            let path = PathBuf::from(self.export_path.trim());
+            if !path.as_os_str().is_empty() {
+                self.dispatch(UiCommand::ExportLog(path));
+            }
+        }
+        if collapse {
+            self.drawer_open = false;
+        }
+    }
+
+    fn draw_toasts(&mut self, ctx: &egui::Context) {
+        let toasts = self.snapshot.toasts.clone();
+        if toasts.is_empty() {
+            return;
+        }
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::new("observer-toasts"))
+            .anchor(Align2::RIGHT_TOP, [-16.0, 56.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(INK_800)
+                    .stroke(Stroke::new(1.0_f32, SODIUM))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_max_width(320.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("NOTIFICATIONS")
+                                    .font(theme::mono(8.0))
+                                    .color(SODIUM),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::small(ui, "DISMISS").clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                        for toast in &toasts {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(&toast.title)
+                                    .font(theme::ui_font(12.0))
+                                    .color(if toast.is_error { BLOOD } else { BONE_100 }),
+                            );
+                            ui.label(
+                                RichText::new(&toast.body)
+                                    .font(theme::mono(8.5))
+                                    .color(BONE_300),
+                            );
+                        }
+                    });
+            });
+        if dismiss {
+            self.dispatch(UiCommand::ClearToasts);
+        }
+    }
+
+    fn poll_live(&mut self, ctx: &egui::Context) {
+        let Some(coordinator) = self.coordinator.as_mut() else {
+            return;
+        };
+        if let Some(snapshot) = coordinator.try_recv_snapshot() {
+            self.snapshot = snapshot;
+        }
+        #[cfg(windows)]
+        while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+            match event.id().as_ref() {
+                "quit" => {
+                    if let Some(mut handle) = self.coordinator.take() {
+                        handle.shutdown();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                "open" => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                _ => {}
+            }
+        }
+
+        ctx.request_repaint_after(Duration::from_millis(80));
+    }
+}
+
+impl Drop for ObserverApp {
+    fn drop(&mut self) {
+        if let Some(mut coordinator) = self.coordinator.take() {
+            coordinator.shutdown();
+        }
+    }
+}
+
+impl eframe::App for ObserverApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_live(ctx);
+        self.draw(ctx);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Widgets & helpers
+// ---------------------------------------------------------------------------
+
+fn footer_button(ui: &mut Ui, label: &str) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(label).font(theme::mono(8.5)).color(INK_900))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0_f32, INK_900))
+            .corner_radius(CornerRadius::same(0)),
+    )
+    .clicked()
+}
+
+fn nav_row(ui: &mut Ui, number: &str, title: &str, count: usize, selected: bool) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+    let hovered = response.hovered();
+    let fill = if selected {
+        INK_800
+    } else if hovered {
+        INK_850
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(0), fill);
+    if selected {
+        let bar = egui::Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height()));
+        painter.rect_filled(bar, CornerRadius::same(0), SODIUM);
+    }
+    painter.text(
+        egui::Pos2::new(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        number,
+        theme::mono(8.5),
+        if selected { SODIUM } else { BONE_500 },
+    );
+    painter.text(
+        egui::Pos2::new(rect.left() + 34.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        theme::ui_font(12.5),
+        if selected { BONE_100 } else { BONE_300 },
+    );
+    if count > 0 {
+        painter.text(
+            egui::Pos2::new(rect.right() - 8.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            count.to_string(),
+            theme::mono(9.0),
+            if selected { SODIUM } else { BONE_500 },
+        );
+    }
+    response
+}
+
+fn tag(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    text: &str,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    theme::paint_tag(ui.painter(), rect, text, fg, bg, border);
+}
+
+fn badge_color(badge: Badge) -> Color32 {
+    match badge {
+        Badge::None => BONE_500,
+        Badge::Online => VERDIGRIS,
+        Badge::Offline | Badge::Unsupported => BLOOD,
+        Badge::LoginRequired | Badge::CaptchaRequired | Badge::RateLimited | Badge::Checking => {
+            SODIUM
+        }
+    }
+}
+
+fn state_color(state: DownloadState) -> Color32 {
+    match state {
+        DownloadState::Completed => VERDIGRIS,
+        DownloadState::Downloading | DownloadState::Extracting => SODIUM,
+        DownloadState::Queued | DownloadState::Grabbed => BONE_300,
+        DownloadState::Paused | DownloadState::PausedQuota => SODIUM,
+        DownloadState::PasswordNeeded => YELLOW,
+        DownloadState::Failed => BLOOD,
+    }
+}
+
+fn empty_state(ui: &mut Ui, title: &str, body: &str) {
+    theme::card_frame().show(ui, |ui| {
+        ui.add_space(18.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(title)
+                    .font(theme::display(20.0))
+                    .color(BONE_300),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(body)
+                    .font(theme::ui_font(11.5))
+                    .color(BONE_500),
+            );
+        });
+        ui.add_space(18.0);
+    });
+}
+
+fn settings_section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+    ui.label(RichText::new(title).font(theme::mono(9.0)).color(SODIUM));
+    ui.add_space(4.0);
+    theme::card_frame().show(ui, body);
+}
+
+fn kv(ui: &mut Ui, key: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(key).font(theme::mono(8.0)).color(BONE_500));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(theme::elide(value, 54))
+                    .font(theme::mono(8.5))
+                    .color(BONE_300),
+            );
+        });
+    });
+}
+
+fn setting_drag_u32(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .font(theme::ui_font(11.5))
+                .color(BONE_300),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(egui::DragValue::new(value).speed(1).range(range))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+    });
+    changed
+}
+
+fn tool_row(ui: &mut Ui, name: &str, summary: &str, available: bool) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("● {name}"))
+                .font(theme::mono(9.5))
+                .color(if available { VERDIGRIS } else { BONE_500 }),
+        );
+        ui.label(
+            RichText::new(summary)
+                .font(theme::mono(8.5))
+                .color(BONE_300),
+        );
+    });
+}
+
+fn segment_row(ui: &mut Ui, segment: &SegmentState) {
+    let length = segment
+        .end_byte
+        .saturating_sub(segment.start_byte)
+        .saturating_add(1)
+        .max(1);
+    let progress = (segment.downloaded_bytes as f32 / length as f32).clamp(0.0, 1.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("S{:02}", segment.index + 1))
+                .font(theme::mono(8.0))
+                .color(BONE_500),
+        );
+        theme::segmented_bar(
+            ui,
+            120.0,
+            progress,
+            if segment.done { VERDIGRIS } else { SODIUM },
+        );
+        ui.label(
+            RichText::new(format!(
+                "{} / {}",
+                format_bytes(segment.downloaded_bytes),
+                format_bytes(length)
+            ))
+            .font(theme::mono(7.5))
+            .color(BONE_300),
+        );
+    });
+}
+
+fn log_row(ui: &mut Ui, entry: &LogEntry) {
+    let color = match entry.level {
+        LogLevel::Info => BONE_300,
+        LogLevel::Warn => SODIUM,
+        LogLevel::Error => BLOOD,
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(&entry.timestamp)
+                .font(theme::mono(7.5))
+                .color(BONE_500),
+        );
+        ui.label(
+            RichText::new(&entry.message)
+                .font(theme::mono(7.5))
+                .color(color),
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Mega folder tree
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct DirNode {
+    dirs: BTreeMap<String, DirNode>,
+    files: Vec<DownloadView>,
+}
+
+impl DirNode {
+    fn insert(&mut self, download: &DownloadView) {
+        let parts: Vec<&str> = download
+            .filename
+            .split(['/', '\\'])
+            .filter(|part| !part.is_empty())
+            .collect();
+        if parts.len() <= 1 {
+            self.files.push(download.clone());
+            return;
+        }
+        let mut node = self;
+        for dir in &parts[..parts.len() - 1] {
+            node = node.dirs.entry((*dir).to_string()).or_default();
+        }
+        let mut leaf = download.clone();
+        leaf.filename = parts[parts.len() - 1].to_string();
+        node.files.push(leaf);
+    }
+
+    fn render(&self, app: &mut ObserverApp, ui: &mut Ui, package_id: PackageId, depth: usize) {
+        for (name, child) in &self.dirs {
+            let header = RichText::new(format!("{}/  ({} file(s))", name, child.count_files()))
+                .font(theme::mono(9.5))
+                .color(SODIUM);
+            egui::CollapsingHeader::new(header)
+                .id_salt((package_id.0, depth, name))
+                .default_open(true)
+                .show(ui, |ui| {
+                    child.render(app, ui, package_id, depth + 1);
+                });
+        }
+        for file in &self.files {
+            app.draw_grabber_file(ui, file, package_id, depth);
+        }
+    }
+
+    fn count_files(&self) -> usize {
+        self.files.len() + self.dirs.values().map(DirNode::count_files).sum::<usize>()
+    }
+}
