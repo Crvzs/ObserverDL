@@ -190,8 +190,16 @@ function resolve(url, ctx)
     if type(children) ~= "table" then
       return
     end
-    for _, child in pairs(children) do
-      walk(child, group, depth)
+    -- Sort keys so directory traversal order is deterministic across runs.
+    local keys = {}
+    for key in pairs(children) do
+      table.insert(keys, key)
+    end
+    table.sort(keys, function(a, b)
+      return tostring(a) < tostring(b)
+    end)
+    for _, key in ipairs(keys) do
+      walk(children[key], group, depth)
     end
   end
 
