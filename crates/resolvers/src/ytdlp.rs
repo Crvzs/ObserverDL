@@ -764,12 +764,12 @@ fn output_template(dest_dir: &Path, explicit_filename: Option<&str>) -> String {
     let dir = dest_dir.to_string_lossy().replace('%', "%%");
     if let Some(name) = explicit_filename {
         let sanitized = sanitize_filename(name.trim());
-        let stem = Path::new(&sanitized)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "video".to_string())
-            .replace('%', "%%");
+        let (stem_raw, _) = observerdl_core::sanitize::split_filename_extension(&sanitized);
+        let stem = if stem_raw.is_empty() {
+            "video".to_string()
+        } else {
+            stem_raw.replace('%', "%%")
+        };
         format!("{dir}/{stem}.%(ext)s")
     } else {
         format!("{dir}/%(title)s [%(id)s].%(ext)s")

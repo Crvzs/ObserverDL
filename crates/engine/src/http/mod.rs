@@ -212,11 +212,25 @@ impl HttpSegmentedBackend {
                 supports_ranges: probe.supports_ranges,
             });
 
-            let filename = req
-                .filename
-                .as_deref()
-                .and_then(sanitize_leaf_candidate)
-                .unwrap_or_else(|| probe.filename.clone());
+            let filename = match req.filename.as_deref().and_then(sanitize_leaf_candidate) {
+                Some(explicit) => {
+                    if observerdl_core::sanitize::split_filename_extension(&explicit)
+                        .1
+                        .is_none()
+                    {
+                        if let (_, Some(probed_ext)) =
+                            observerdl_core::sanitize::split_filename_extension(&probe.filename)
+                        {
+                            format!("{explicit}{probed_ext}")
+                        } else {
+                            explicit
+                        }
+                    } else {
+                        explicit
+                    }
+                }
+                None => probe.filename.clone(),
+            };
             let existing_filename = existing_dl.as_ref().map(|rec| rec.filename.as_str());
             let persisted_filename = persisted_filename_with_leaf(existing_filename, &filename);
 

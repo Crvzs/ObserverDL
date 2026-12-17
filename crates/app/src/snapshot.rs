@@ -147,6 +147,8 @@ pub struct ToastMessage {
     pub title: String,
     pub body: String,
     pub is_error: bool,
+    /// Optional view to open when the user clicks this notification.
+    pub target_view: Option<View>,
 }
 
 /// View of a single download item.

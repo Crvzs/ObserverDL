@@ -1192,3 +1192,155 @@ async fn extensionless_url_probed_as_png_is_auto_sorted_into_photos() {
 
     handle.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_preserves_extension_and_completion_toast_targets_completed_view() {
+    use observerdl_app::snapshot::View;
+
+    let payload = vec![0x4Du8; 64 * 1024];
+    let server = MockHttpServer::start(MockServerConfig {
+        body: payload.clone(),
+        support_ranges: true,
+        ..Default::default()
+    })
+    .await;
+
+    let dir = tempdir().unwrap();
+    let out_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let paths = AppPaths::from_data_dir(dir.path().join("app-data"));
+    let mut handle = start(paths);
+    let initial = handle.take_initial_snapshot().expect("initial snapshot");
+    let mut next = initial.settings.clone();
+    next.default_download_dir = out_dir.clone();
+    next.auto_extract_archives = false;
+    assert!(handle.send(UiCommand::UpdateSettings(next)));
+    wait_for(&mut handle, "settings saved", |snapshot| {
+        snapshot.settings.default_download_dir == out_dir
+    })
+    .await;
+
+    assert!(handle.send(UiCommand::AddLinks(server.url("/clip.mp4"))));
+    let staged = wait_for(&mut handle, "clip.mp4 staged", |snapshot| {
+        snapshot.grabber_count() == 1
+    })
+    .await;
+    let package_id = staged.packages[0].id;
+    let download_id = staged.packages[0].downloads[0].id;
+    assert_eq!(staged.packages[0].downloads[0].filename, "clip.mp4");
+
+    // Renaming without typing `.mp4` automatically preserves the original extension.
+    assert!(handle.send(UiCommand::RenameDownload {
+        download_id,
+        new_filename: "Holiday Highlight".into(),
+    }));
+    let renamed = wait_for(&mut handle, "extension preserved after rename", |snapshot| {
+        snapshot.packages[0].downloads[0].filename == "Holiday Highlight.mp4"
+    })
+    .await;
+    assert_eq!(renamed.packages[0].name, "Holiday Highlight.mp4");
+    assert_eq!(renamed.packages[0].category_label.as_deref(), Some("Videos"));
+    assert_eq!(renamed.packages[0].dest_dir, out_dir.join("Videos"));
+
+    assert!(handle.send(UiCommand::StartPackage(package_id)));
+    let completed = wait_for(&mut handle, "renamed video completed with toast", |snapshot| {
+        snapshot.completed_count() == 1
+            && snapshot
+                .toasts
+                .iter()
+                .any(|toast| toast.title == "Package complete")
+    })
+    .await;
+    let toast = completed
+        .toasts
+        .iter()
+        .find(|toast| toast.title == "Package complete")
+        .expect("completion toast present");
+    assert_eq!(toast.target_view, Some(View::Completed));
+    assert_eq!(
+        std::fs::read(out_dir.join("Videos").join("Holiday Highlight.mp4")).unwrap(),
+        payload
+    );
+
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renaming_extensionless_url_before_probe_inherits_probed_extension() {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+
+    let payload: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6];
+    let body_for_route = payload.clone();
+    let app = Router::new().route(
+        "/asset-99",
+        get(move || {
+            let body = body_for_route.clone();
+            async move {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "image/png")],
+                    body,
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let out_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let paths = AppPaths::from_data_dir(dir.path().join("app-data"));
+    let mut handle = start(paths);
+    let initial = handle.take_initial_snapshot().expect("initial snapshot");
+    let mut next = initial.settings.clone();
+    next.default_download_dir = out_dir.clone();
+    next.auto_extract_archives = false;
+    assert!(handle.send(UiCommand::UpdateSettings(next)));
+    wait_for(&mut handle, "settings saved", |snapshot| {
+        snapshot.settings.default_download_dir == out_dir
+    })
+    .await;
+
+    assert!(handle.send(UiCommand::AddLinks(format!("http://{addr}/asset-99"))));
+    let staged = wait_for(&mut handle, "asset-99 staged", |snapshot| {
+        snapshot.grabber_count() == 1
+    })
+    .await;
+    let package_id = staged.packages[0].id;
+    let download_id = staged.packages[0].downloads[0].id;
+
+    assert!(handle.send(UiCommand::RenameDownload {
+        download_id,
+        new_filename: "Vacation".into(),
+    }));
+    wait_for(&mut handle, "renamed to Vacation", |snapshot| {
+        snapshot.packages[0].downloads[0].filename == "Vacation"
+    })
+    .await;
+
+    assert!(handle.send(UiCommand::StartPackage(package_id)));
+    let completed = wait_for(&mut handle, "renamed image probed and sorted", |snapshot| {
+        snapshot.completed_count() == 1
+            && snapshot
+                .packages
+                .iter()
+                .find(|pkg| pkg.id == package_id)
+                .is_some_and(|pkg| pkg.dest_dir == out_dir.join("Photos"))
+    })
+    .await;
+    assert_eq!(completed.packages[0].downloads[0].filename, "Vacation.png");
+    assert_eq!(
+        std::fs::read(out_dir.join("Photos").join("Vacation.png")).unwrap(),
+        payload
+    );
+
+    handle.shutdown();
+}

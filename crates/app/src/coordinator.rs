@@ -25,7 +25,8 @@ use observerdl_core::model::{
 };
 use observerdl_core::paths::AppPaths;
 use observerdl_core::sanitize::{
-    resolve_safe_child_path, sanitize_filename, to_windows_long_path, unique_path,
+    resolve_safe_child_path, sanitize_filename, split_filename_extension, to_windows_long_path,
+    unique_path,
 };
 use observerdl_core::settings::{CategoryKind, Settings};
 use observerdl_native_host::pipe as bridge_pipe;
@@ -62,6 +63,7 @@ use crate::linkgrabber::{
 use crate::snapshot::{
     Badge, BrowserHostView, DownloadView, EngineState, LogEntry, LogLevel, PackageView, PathsView,
     RegistryView, ResolverEntryView, SourceKind, ToastMessage, ToolView, ToolsView, UiSnapshot,
+    View,
 };
 use crate::urls::extract_http_urls;
 
@@ -649,12 +651,23 @@ impl Coordinator {
     }
 
     fn toast(&mut self, title: impl Into<String>, body: impl Into<String>, is_error: bool) {
+        self.toast_with_target(title, body, is_error, None);
+    }
+
+    fn toast_with_target(
+        &mut self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        is_error: bool,
+        target_view: Option<View>,
+    ) {
         let title = title.into();
         let body = body.into();
         self.toasts.push(ToastMessage {
             title: title.clone(),
             body: body.clone(),
             is_error,
+            target_view,
         });
         if self.toasts.len() > 4 {
             let excess = self.toasts.len() - 4;
@@ -1349,7 +1362,12 @@ impl Coordinator {
                             .collect::<Vec<_>>()
                             .join(", ");
                         self.log(LogLevel::Info, format!("Installed media tools: {names}"));
-                        self.toast("Media tools installed", names, false);
+                        self.toast_with_target(
+                            "Media tools installed",
+                            names,
+                            false,
+                            Some(View::Resolvers),
+                        );
 
                         // Probe any staged Grabber video links now that yt-dlp is available.
                         if let Some(tool) = self.tools.resolve_yt_dlp() {
@@ -2457,7 +2475,12 @@ impl Coordinator {
                         LogLevel::Warn,
                         format!("Download #{download_id} needs yt-dlp before it can start"),
                     );
-                    self.toast("Media tools needed", message, true);
+                    self.toast_with_target(
+                        "Media tools needed",
+                        message,
+                        true,
+                        Some(View::Resolvers),
+                    );
                     return;
                 }
             },
@@ -2583,7 +2606,7 @@ impl Coordinator {
             .flatten()
             .map(|pkg| pkg.name)
             .unwrap_or_else(|| format!("package #{package_id}"));
-        self.toast("Package complete", package_name, false);
+        self.toast_with_target("Package complete", package_name, false, Some(View::Completed));
     }
 
     fn apply_extract_outcome(
@@ -2619,7 +2642,7 @@ impl Coordinator {
                 }
                 self.log(LogLevel::Info, format!("Package #{package_id}: {note}"));
                 if explicit_password_attempt {
-                    self.toast("Archive unlocked", note, false);
+                    self.toast_with_target("Archive unlocked", note, false, Some(View::Completed));
                 }
             }
             Ok(PackageExtractOutcome::PasswordNeeded {
@@ -2636,7 +2659,7 @@ impl Coordinator {
                     meta.extraction_note = Some(format!("Password needed — {archive_name}"));
                 }
                 self.log(LogLevel::Warn, format!("Package #{package_id}: {note}"));
-                self.toast(
+                self.toast_with_target(
                     if wrong_password {
                         "Incorrect archive password"
                     } else {
@@ -2644,6 +2667,7 @@ impl Coordinator {
                     },
                     archive_name,
                     true,
+                    Some(View::Downloads),
                 );
             }
             Ok(PackageExtractOutcome::IncompleteVolumes(missing)) => {
@@ -2733,10 +2757,17 @@ impl Coordinator {
             self.toast("Invalid filename", "Enter a valid file name", true);
             return;
         }
-        let leaf = sanitize_filename(trimmed);
+        let old_leaf = leaf_filename(&record.filename).to_string();
+        let mut leaf = sanitize_filename(trimmed);
         if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains(['/', '\\']) {
             self.toast("Invalid filename", "Enter a valid file name", true);
             return;
+        }
+        // Prevent accidental deletion of the file extension (e.g. `.mp4` -> blank type).
+        if let (_, Some(old_ext)) = split_filename_extension(&old_leaf) {
+            if split_filename_extension(&leaf).1.is_none() {
+                leaf.push_str(old_ext);
+            }
         }
         let persisted_name = match relative_parent_prefix(&record.filename) {
             Some(prefix) => format!("{prefix}/{leaf}"),
@@ -2772,7 +2803,6 @@ impl Coordinator {
             self.toast("Could not rename file", err.to_string(), true);
             return;
         }
-        let old_leaf = leaf_filename(&record.filename).to_string();
         let siblings = self
             .db
             .list_downloads_for_package(pkg.id)

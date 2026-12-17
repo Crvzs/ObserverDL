@@ -12,7 +12,9 @@ use eframe::egui::{
 };
 use observerdl_core::branding;
 use observerdl_core::model::{BackendKind, DownloadId, DownloadState, PackageId, SegmentState};
-use observerdl_core::sanitize::resolve_safe_child_path;
+use observerdl_core::sanitize::{
+    combine_stem_with_extension, resolve_safe_child_path, split_filename_extension,
+};
 use observerdl_core::settings::{CategoryKind, Settings};
 use observerdl_resolvers::YtDlpPreset;
 
@@ -36,6 +38,15 @@ const VIEWS: [View; 5] = [
     View::Settings,
 ];
 
+/// Active inline rename edit for a staged file in the Grabber.
+/// Keeps any recognized extension locked outside the text box so the user
+/// cannot accidentally delete `.mp4`, `.zip`, etc. while typing a new name.
+struct RenameState {
+    download_id: DownloadId,
+    stem: String,
+    locked_ext: Option<String>,
+}
+
 /// Observer OS application state, shared by the live GUI and screenshot shell.
 pub struct ObserverApp {
     snapshot: UiSnapshot,
@@ -56,8 +67,8 @@ pub struct ObserverApp {
     force_quit: bool,
     minimized_to_tray_notified: bool,
     focus_on_first_frame: bool,
-    /// Active inline rename edit: `(download_id, editable leaf filename)`.
-    rename_download: Option<(DownloadId, String)>,
+    /// Active inline rename edit (with any file extension locked separately).
+    rename_download: Option<RenameState>,
     /// Download that should receive keyboard focus on the next frame.
     rename_focus: Option<DownloadId>,
     /// Per-package file name filters in the Grabber.
@@ -993,7 +1004,7 @@ impl ObserverApp {
             && self
                 .rename_download
                 .as_ref()
-                .is_some_and(|(id, _)| all_ids.contains(id))
+                .is_some_and(|state| all_ids.contains(&state.download_id))
         {
             self.rename_download = None;
             self.rename_focus = None;
@@ -1067,18 +1078,34 @@ impl ObserverApp {
         let mut cancel = false;
         let mut menu_action: Option<TextMenuAction> = None;
         let mut submitted: Option<String> = None;
-        if let Some((_, text)) = self.rename_download.as_mut() {
+        if let Some(state) = self.rename_download.as_mut() {
             ui.horizontal(|ui| {
                 ui.add_space(depth as f32 * 14.0 + 6.0);
                 ui.label(RichText::new("FILE").font(theme::mono(7.5)).color(SODIUM));
-                let mut output = TextEdit::singleline(text)
-                    .desired_width(250.0)
+                let mut output = TextEdit::singleline(&mut state.stem)
+                    .desired_width(240.0)
                     .font(theme::mono(10.0))
                     .hint_text("New filename")
                     .show(ui);
+                if let Some(ext) = state.locked_ext.as_deref() {
+                    let ext_frame = egui::Frame::new()
+                        .fill(INK_850)
+                        .stroke(Stroke::new(1.0_f32, bone(45)))
+                        .inner_margin(egui::Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(ext)
+                                    .font(theme::mono(9.5))
+                                    .color(SODIUM),
+                            );
+                        });
+                    ext_frame
+                        .response
+                        .on_hover_text("File extension is preserved automatically");
+                }
                 if focus_pending {
                     output.response.request_focus();
-                    let len = text.chars().count();
+                    let len = state.stem.chars().count();
                     output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
                         egui::text::CCursor::new(0),
                         egui::text::CCursor::new(len),
@@ -1094,7 +1121,7 @@ impl ObserverApp {
                 if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                     cancel = true;
                 }
-                let has_text = !text.is_empty();
+                let has_text = !state.stem.is_empty();
                 output.response.context_menu(|ui| {
                     single_line_context_menu(ui, has_text, &mut menu_action);
                 });
@@ -1108,7 +1135,10 @@ impl ObserverApp {
                 });
             });
             if save {
-                submitted = Some(text.clone());
+                submitted = Some(combine_stem_with_extension(
+                    &state.stem,
+                    state.locked_ext.as_deref(),
+                ));
             }
         }
         if clear_focus {
@@ -1117,17 +1147,31 @@ impl ObserverApp {
         match menu_action {
             Some(TextMenuAction::Paste) => {
                 if let Some(clipboard_text) = read_clipboard_nonempty() {
-                    if let Some((_, text)) = self.rename_download.as_mut() {
-                        *text = normalize_single_line(&clipboard_text);
+                    if let Some(state) = self.rename_download.as_mut() {
+                        let pasted = normalize_single_line(&clipboard_text);
+                        if let Some(ext) = state.locked_ext.as_deref() {
+                            if pasted.len() > ext.len()
+                                && pasted[pasted.len() - ext.len()..].eq_ignore_ascii_case(ext)
+                            {
+                                state.stem = pasted[..pasted.len() - ext.len()].to_string();
+                            } else {
+                                state.stem = pasted;
+                            }
+                        } else {
+                            state.stem = pasted;
+                        }
                     }
-                    self.rename_focus = self.rename_download.as_ref().map(|(id, _)| *id);
+                    self.rename_focus = self
+                        .rename_download
+                        .as_ref()
+                        .map(|state| state.download_id);
                 } else {
                     self.notify_clipboard_empty();
                 }
             }
             Some(TextMenuAction::Clear) => {
-                if let Some((_, text)) = self.rename_download.as_mut() {
-                    text.clear();
+                if let Some(state) = self.rename_download.as_mut() {
+                    state.stem.clear();
                 }
             }
             None => {}
@@ -1138,10 +1182,10 @@ impl ObserverApp {
             return;
         }
         if let Some(new_name) = submitted {
-            if let Some((download_id, _)) = self.rename_download.take() {
+            if let Some(state) = self.rename_download.take() {
                 self.rename_focus = None;
                 self.dispatch(UiCommand::RenameDownload {
-                    download_id,
+                    download_id: state.download_id,
                     new_filename: new_name,
                 });
             }
@@ -1159,7 +1203,7 @@ impl ObserverApp {
         if self
             .rename_download
             .as_ref()
-            .is_some_and(|(id, _)| *id == download.id)
+            .is_some_and(|state| state.download_id == download.id)
         {
             self.draw_grabber_rename_row(ui, download, depth);
             return;
@@ -1235,10 +1279,13 @@ impl ObserverApp {
             });
         }
         if start_rename {
-            self.rename_download = Some((
-                download.id,
-                leaf_display_name(&download.filename).to_string(),
-            ));
+            let leaf = leaf_display_name(&download.filename);
+            let (stem, locked_ext) = split_filename_extension(leaf);
+            self.rename_download = Some(RenameState {
+                download_id: download.id,
+                stem: stem.to_string(),
+                locked_ext: locked_ext.map(ToString::to_string),
+            });
             self.rename_focus = Some(download.id);
         }
     }
@@ -2507,6 +2554,7 @@ impl ObserverApp {
             return;
         }
         let mut dismiss = false;
+        let mut navigate_to: Option<View> = None;
         egui::Area::new(egui::Id::new("observer-toasts"))
             .anchor(Align2::RIGHT_TOP, [-16.0, 56.0])
             .order(egui::Order::Foreground)
@@ -2529,21 +2577,74 @@ impl ObserverApp {
                                 }
                             });
                         });
-                        for toast in &toasts {
+                        for (idx, toast) in toasts.iter().enumerate() {
                             ui.separator();
-                            ui.label(
-                                RichText::new(&toast.title)
-                                    .font(theme::ui_font(12.0))
-                                    .color(if toast.is_error { BLOOD } else { BONE_100 }),
-                            );
-                            ui.label(
-                                RichText::new(&toast.body)
-                                    .font(theme::mono(8.5))
-                                    .color(BONE_300),
-                            );
+                            if let Some(target_view) = toast.target_view {
+                                let item_id = ui.id().with(("toast-item", idx));
+                                let inner = egui::Frame::new()
+                                    .fill(INK_850)
+                                    .stroke(Stroke::new(1.0_f32, bone(25)))
+                                    .inner_margin(egui::Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(284.0);
+                                        ui.label(
+                                            RichText::new(&toast.title)
+                                                .font(theme::ui_font(12.0))
+                                                .color(if toast.is_error { BLOOD } else { BONE_100 }),
+                                        );
+                                        ui.label(
+                                            RichText::new(&toast.body)
+                                                .font(theme::mono(8.5))
+                                                .color(BONE_300),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "OPEN {}  →",
+                                                target_view.title().to_ascii_uppercase()
+                                            ))
+                                            .font(theme::mono(8.0))
+                                            .color(SODIUM),
+                                        );
+                                    });
+                                let response = ui
+                                    .interact(inner.response.rect, item_id, Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if response.hovered() {
+                                    ui.painter().rect_filled(
+                                        inner.response.rect,
+                                        CornerRadius::ZERO,
+                                        alpha(SODIUM, 18),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        inner.response.rect,
+                                        CornerRadius::ZERO,
+                                        Stroke::new(1.0_f32, SODIUM),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                if response.clicked() {
+                                    navigate_to = Some(target_view);
+                                    dismiss = true;
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(&toast.title)
+                                        .font(theme::ui_font(12.0))
+                                        .color(if toast.is_error { BLOOD } else { BONE_100 }),
+                                );
+                                ui.label(
+                                    RichText::new(&toast.body)
+                                        .font(theme::mono(8.5))
+                                        .color(BONE_300),
+                                );
+                            }
                         }
                     });
             });
+        if let Some(view) = navigate_to {
+            self.view = view;
+        }
         if dismiss {
             self.dispatch(UiCommand::ClearToasts);
         }

@@ -1,5 +1,6 @@
 /target
 dist/
+.superpowers/
 vault/.obsidian/workspace.json
 vault/.obsidian/workspace-mobile.json
 *.part

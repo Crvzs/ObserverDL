@@ -179,6 +179,70 @@ pub fn to_windows_long_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Splits a leaf filename into `(stem, Some(".ext"))` when it ends with a recognized
+/// file extension (including compound archive suffixes like `.tar.gz`), or `(leaf, None)`
+/// when it has no extension (or is a dotfile / version string like `Release v2.0`).
+pub fn split_filename_extension(leaf: &str) -> (&str, Option<&str>) {
+    const COMPOUND_EXTS: &[&str] = &[".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4"];
+    let lower = leaf.to_ascii_lowercase();
+    for compound in COMPOUND_EXTS {
+        if lower.ends_with(compound) && leaf.len() > compound.len() {
+            let split_at = leaf.len() - compound.len();
+            let stem = &leaf[..split_at];
+            if !stem.is_empty() && !stem.ends_with('.') {
+                return (stem, Some(&leaf[split_at..]));
+            }
+        }
+    }
+
+    let Some(dot) = leaf.rfind('.') else {
+        return (leaf, None);
+    };
+    if dot == 0 {
+        return (leaf, None);
+    }
+    let stem = &leaf[..dot];
+    let ext_with_dot = &leaf[dot..];
+    let ext_body = &leaf[dot + 1..];
+    if stem.is_empty() || stem.ends_with('.') || ext_body.is_empty() || ext_body.len() > 10 {
+        return (leaf, None);
+    }
+    if !ext_body.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return (leaf, None);
+    }
+    let has_alpha = ext_body.bytes().any(|b| b.is_ascii_alphabetic());
+    let is_split_volume = ext_body.len() == 3 && ext_body.bytes().all(|b| b.is_ascii_digit());
+    if has_alpha || is_split_volume {
+        (stem, Some(ext_with_dot))
+    } else {
+        (leaf, None)
+    }
+}
+
+/// Combines an edited filename stem with an optional locked extension (e.g. `".mp4"`),
+/// avoiding duplicated suffixes if the user typed the extension themselves.
+///
+/// Returns an empty string when the edited stem is blank so callers can reject empty renames.
+pub fn combine_stem_with_extension(stem: &str, locked_ext: Option<&str>) -> String {
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Some(ext) = locked_ext else {
+        return trimmed.to_string();
+    };
+    if trimmed.len() > ext.len()
+        && trimmed[trimmed.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    {
+        let base = trimmed[..trimmed.len() - ext.len()].trim_end();
+        if base.is_empty() {
+            return String::new();
+        }
+        return format!("{base}{ext}");
+    }
+    format!("{trimmed}{ext}")
+}
+
 /// Returns `path` if it does not exist, or appends ` (1)`, ` (2)`, etc. before the extension until unique.
 pub fn unique_path(path: &Path) -> PathBuf {
     if !to_windows_long_path(path).exists() {
@@ -242,6 +306,37 @@ mod tests {
         std::fs::write(to_windows_long_path(&first), b"existing").unwrap();
         let second = long_parent.join("payload (1).bin");
         assert_eq!(unique_path(&first), second);
+    }
+
+    #[test]
+    fn test_split_and_combine_filename_extension() {
+        assert_eq!(split_filename_extension("clip.mp4"), ("clip", Some(".mp4")));
+        assert_eq!(split_filename_extension("Archive.7z"), ("Archive", Some(".7z")));
+        assert_eq!(
+            split_filename_extension("backup.tar.gz"),
+            ("backup", Some(".tar.gz"))
+        );
+        assert_eq!(
+            split_filename_extension("volume.001"),
+            ("volume", Some(".001"))
+        );
+        assert_eq!(split_filename_extension("photo-42"), ("photo-42", None));
+        assert_eq!(
+            split_filename_extension("Release v2.0"),
+            ("Release v2.0", None)
+        );
+        assert_eq!(split_filename_extension(".gitignore"), (".gitignore", None));
+
+        assert_eq!(
+            combine_stem_with_extension("My Clip", Some(".mp4")),
+            "My Clip.mp4"
+        );
+        assert_eq!(
+            combine_stem_with_extension("My Clip.MP4", Some(".mp4")),
+            "My Clip.mp4"
+        );
+        assert_eq!(combine_stem_with_extension("   ", Some(".mp4")), "");
+        assert_eq!(combine_stem_with_extension("photo-42", None), "photo-42");
     }
 
     #[test]
