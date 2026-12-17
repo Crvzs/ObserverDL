@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use observerdl_core::model::{BackendKind, DownloadId, DownloadState, PackageId, SegmentState};
-use observerdl_core::settings::Settings;
+use observerdl_core::settings::{CategoryFolders, Settings};
 use observerdl_resolvers::YtDlpPreset;
 
 use crate::snapshot::{
@@ -44,11 +44,14 @@ pub const SCREENSHOT_STATES: [&str; 6] = [
 ];
 
 fn base_settings() -> Settings {
+    let default_download_dir = PathBuf::from(r"C:\Users\Alex\Downloads");
     Settings {
         max_connections_per_file: 8,
         min_split_bytes: 1_048_576,
         global_speed_limit_bps: None,
-        default_download_dir: PathBuf::from(r"C:\Users\Alex\Downloads"),
+        default_download_dir: default_download_dir.clone(),
+        auto_sort_by_category: true,
+        category_folders: CategoryFolders::for_base_dir(&default_download_dir),
         auto_check_updates: false,
         clipboard_watch: false,
         auto_extract_archives: true,
@@ -215,6 +218,7 @@ fn item(
             Vec::new()
         },
         status_note: None,
+        selected: true,
     }
 }
 
@@ -267,56 +271,36 @@ fn grabber_fixture() -> Fixture {
     let downloads_dir = snapshot.settings.default_download_dir.clone();
 
     let pkg1 = PackageId(1);
-    let mut mega = item(
-        11,
-        pkg1.0,
-        "Season 1/Disc 01/Episode_01.mkv",
-        BackendKind::Mega,
-        DownloadState::Grabbed,
-        Some(2_523_000_000),
-        0,
-        0,
-        SourceKind::MegaFolder,
-        Badge::Online,
-    );
-    mega.preset = YtDlpPreset::Best;
-    let mut ep2 = item(
-        12,
-        pkg1.0,
-        "Season 1/Disc 01/Episode_02.mkv",
-        BackendKind::Mega,
-        DownloadState::Grabbed,
-        Some(2_373_000_000),
-        0,
-        0,
-        SourceKind::MegaFolder,
-        Badge::Online,
-    );
-    ep2.status_note = Some("Ready to download".into());
-    let ep3 = item(
-        13,
-        pkg1.0,
-        "Season 1/Disc 02/Episode_03.mkv",
-        BackendKind::Mega,
-        DownloadState::Grabbed,
-        Some(2_620_000_000),
-        0,
-        0,
-        SourceKind::MegaFolder,
-        Badge::Online,
-    );
-    let extras = item(
-        14,
-        pkg1.0,
-        "Season 1/Extras/Behind_the_Scenes.zip",
-        BackendKind::Mega,
-        DownloadState::Grabbed,
-        Some(193_000_000),
-        0,
-        0,
-        SourceKind::MegaFolder,
-        Badge::Online,
-    );
+    let season_files: [(&str, u64, bool); 8] = [
+        ("Season 1/Disc 01/Episode_01.mkv", 2_523_000_000, true),
+        ("Season 1/Disc 01/Episode_02.mkv", 2_373_000_000, true),
+        ("Season 1/Disc 01/Episode_03.mkv", 2_620_000_000, true),
+        ("Season 1/Disc 01/Episode_04.mkv", 2_410_000_000, true),
+        ("Season 1/Disc 02/Episode_05.mkv", 2_480_000_000, true),
+        ("Season 1/Disc 02/Episode_06.mkv", 2_530_000_000, true),
+        ("Season 1/Extras/Behind_the_Scenes.zip", 193_000_000, false),
+        ("Season 1/Extras/Deleted_Scenes.zip", 84_000_000, false),
+    ];
+    let mut season = Vec::new();
+    for (offset, (name, size, selected)) in season_files.into_iter().enumerate() {
+        let mut view = item(
+            11 + offset as i64,
+            pkg1.0,
+            name,
+            BackendKind::Mega,
+            DownloadState::Grabbed,
+            Some(size),
+            0,
+            0,
+            SourceKind::MegaFolder,
+            Badge::Online,
+        );
+        view.selected = selected;
+        if offset == 1 {
+            view.status_note = Some("Ready to download".into());
+        }
+        season.push(view);
+    }
     snapshot.packages.push(PackageView {
         id: pkg1,
         name: "Hollow Crown — Season 1".into(),
@@ -325,7 +309,9 @@ fn grabber_fixture() -> Fixture {
         source: SourceKind::MegaFolder,
         badge: Badge::Online,
         extraction_note: None,
-        downloads: vec![mega, ep2, ep3, extras],
+        custom_dest_dir: false,
+        category_label: None,
+        downloads: season,
     });
 
     let pkg2 = PackageId(2);
@@ -346,11 +332,13 @@ fn grabber_fixture() -> Fixture {
     snapshot.packages.push(PackageView {
         id: pkg2,
         name: "Field_Notes_Complete.zip".into(),
-        dest_dir: downloads_dir.clone(),
+        dest_dir: downloads_dir.join("Compressed"),
         auto_extract: true,
         source: SourceKind::Hoster,
         badge: Badge::RateLimited,
         extraction_note: None,
+        custom_dest_dir: false,
+        category_label: Some("Compressed".into()),
         downloads: vec![rate_limited],
     });
 
@@ -371,12 +359,40 @@ fn grabber_fixture() -> Fixture {
     snapshot.packages.push(PackageView {
         id: pkg3,
         name: "Kestrel — Live at the Conservatory".into(),
-        dest_dir: downloads_dir,
+        dest_dir: downloads_dir.join("Videos"),
         auto_extract: true,
         source: SourceKind::Video,
         badge: Badge::Online,
         extraction_note: None,
+        custom_dest_dir: false,
+        category_label: Some("Videos".into()),
         downloads: vec![video],
+    });
+
+    let pkg4 = PackageId(4);
+    let custom = item(
+        41,
+        pkg4.0,
+        "Brand_Kit.zip",
+        BackendKind::HttpSegmented,
+        DownloadState::Grabbed,
+        Some(48_000_000),
+        0,
+        0,
+        SourceKind::Direct,
+        Badge::Online,
+    );
+    snapshot.packages.push(PackageView {
+        id: pkg4,
+        name: "Brand_Kit.zip".into(),
+        dest_dir: PathBuf::from(r"C:\Users\Alex\Work\Brand Kit"),
+        auto_extract: true,
+        source: SourceKind::Direct,
+        badge: Badge::Online,
+        extraction_note: None,
+        custom_dest_dir: true,
+        category_label: None,
+        downloads: vec![custom],
     });
 
     snapshot.recompute_aggregates();
@@ -409,6 +425,8 @@ fn downloads_fixture(drawer_open: bool) -> Fixture {
         source: SourceKind::Direct,
         badge: Badge::Online,
         extraction_note: None,
+        custom_dest_dir: false,
+        category_label: None,
         downloads: vec![active],
     });
 
@@ -469,6 +487,8 @@ fn downloads_fixture(drawer_open: bool) -> Fixture {
         source: SourceKind::MegaFolder,
         badge: Badge::Online,
         extraction_note: None,
+        custom_dest_dir: false,
+        category_label: None,
         downloads: vec![quota, quota_part],
     });
 
@@ -494,6 +514,8 @@ fn downloads_fixture(drawer_open: bool) -> Fixture {
         source: SourceKind::Direct,
         badge: Badge::Online,
         extraction_note: Some("Password needed".into()),
+        custom_dest_dir: false,
+        category_label: None,
         downloads: vec![locked],
     });
 
@@ -542,6 +564,8 @@ fn completed_fixture() -> Fixture {
         source: SourceKind::Direct,
         badge: Badge::Online,
         extraction_note: Some("Extracted 24 files".into()),
+        custom_dest_dir: false,
+        category_label: None,
         downloads: vec![done],
     });
 
@@ -576,6 +600,8 @@ fn completed_fixture() -> Fixture {
         source: SourceKind::MegaFolder,
         badge: Badge::Online,
         extraction_note: Some("Extracted 3 archives · 61 files".into()),
+        custom_dest_dir: false,
+        category_label: None,
         downloads: photos,
     });
 
@@ -601,6 +627,8 @@ fn completed_fixture() -> Fixture {
         source: SourceKind::Video,
         badge: Badge::Online,
         extraction_note: None,
+        custom_dest_dir: false,
+        category_label: None,
         downloads: vec![video],
     });
 

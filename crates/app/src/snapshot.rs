@@ -170,6 +170,8 @@ pub struct DownloadView {
     pub available_presets: Vec<YtDlpPreset>,
     /// Extra plain-English status text supplied by the coordinator.
     pub status_note: Option<String>,
+    /// Whether this grabbed file is selected to start (defaults to `true`).
+    pub selected: bool,
 }
 
 /// Human-readable status pill label for a [`DownloadState`].
@@ -294,6 +296,10 @@ pub struct PackageView {
     pub badge: Badge,
     /// Extraction outcome label (e.g. `Extracted 12 files`).
     pub extraction_note: Option<String>,
+    /// True when the user explicitly chose a destination folder for this package.
+    pub custom_dest_dir: bool,
+    /// Category label auto-applied at staging time (e.g. `Compressed`), if any.
+    pub category_label: Option<String>,
     pub downloads: Vec<DownloadView>,
 }
 
@@ -722,6 +728,8 @@ mod tests {
                 source: SourceKind::Direct,
                 badge: Badge::Online,
                 extraction_note: None,
+                custom_dest_dir: false,
+                category_label: None,
                 downloads: vec![DownloadView {
                     id: DownloadId(1),
                     package_id: PackageId(1),
@@ -739,6 +747,7 @@ mod tests {
                     preset: YtDlpPreset::Best,
                     available_presets: Vec::new(),
                     status_note: None,
+                    selected: true,
                 }],
             }],
             ..UiSnapshot::default()

@@ -24,8 +24,10 @@ use observerdl_core::model::{
     NewPackage, PackageId, SegmentState,
 };
 use observerdl_core::paths::AppPaths;
-use observerdl_core::sanitize::{resolve_safe_child_path, sanitize_filename, to_windows_long_path};
-use observerdl_core::settings::Settings;
+use observerdl_core::sanitize::{
+    resolve_safe_child_path, sanitize_filename, to_windows_long_path, unique_path,
+};
+use observerdl_core::settings::{CategoryKind, Settings};
 use observerdl_native_host::pipe as bridge_pipe;
 use observerdl_native_host::protocol::{self as bridge_protocol, BridgeRequest, BridgeResponse};
 use observerdl_native_host::registration::{
@@ -67,6 +69,8 @@ use crate::urls::extract_http_urls;
 const CATCH_SETTLE_TIMEOUT_MS: u64 = 1_500;
 
 /// Commands accepted by the coordinator actor.
+// `UpdateSettings` carries the full settings struct by value over the command channel.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     /// Extract valid HTTP(S) links from free-form pasted text and stage them.
@@ -75,6 +79,21 @@ pub enum UiCommand {
     StartPackage(PackageId),
     /// Start every grabbed download across the Grabber.
     StartAllGrabbed,
+    /// Rename a staged (or inactive paused/failed) download before starting.
+    RenameDownload {
+        download_id: DownloadId,
+        new_filename: String,
+    },
+    /// Toggle selection for one staged download in the Grabber.
+    SetDownloadSelected {
+        download_id: DownloadId,
+        selected: bool,
+    },
+    /// Toggle selection for a batch of staged downloads in the Grabber.
+    SetDownloadsSelected {
+        download_ids: Vec<DownloadId>,
+        selected: bool,
+    },
     /// Pause one active download (checkpoint is flushed by the backend).
     PauseDownload(DownloadId),
     /// Resume/retry a paused or failed download.
@@ -183,6 +202,8 @@ pub struct CoordinatorConfig {
     pub verifying_key: Option<VerifyingKey>,
     /// Optional URL rewrites for manifest tool artifacts (loopback tests).
     pub tool_url_rewrites: BTreeMap<String, String>,
+    /// Optional host-origin rewrites for Lua resolver HTTP helpers (loopback tests).
+    pub resolver_host_rewrites: BTreeMap<String, String>,
     /// Named pipe for the browser bridge; `None` disables it (tests/screenshots default off).
     pub bridge_pipe_name: Option<String>,
 }
@@ -197,6 +218,7 @@ impl CoordinatorConfig {
             allow_loopback_http: false,
             verifying_key: None,
             tool_url_rewrites: BTreeMap::new(),
+            resolver_host_rewrites: BTreeMap::new(),
             bridge_pipe_name: None,
         }
     }
@@ -204,6 +226,12 @@ impl CoordinatorConfig {
     /// Enables real Windows toasts for the live desktop app.
     pub fn with_system_toasts(mut self, enabled: bool) -> Self {
         self.enable_system_toasts = enabled;
+        self
+    }
+
+    /// Adds host-origin rewrites for embedded Lua resolvers (loopback test seam).
+    pub fn with_resolver_host_rewrites(mut self, rewrites: BTreeMap<String, String>) -> Self {
+        self.resolver_host_rewrites = rewrites;
         self
     }
 
@@ -363,6 +391,10 @@ struct PackageMeta {
     source: Option<SourceKind>,
     badge: Option<Badge>,
     extraction_note: Option<String>,
+    /// True when the user picked an explicit destination folder for this package.
+    custom_dest_dir: bool,
+    /// Category auto-applied at staging time (e.g. `Compressed`), if any.
+    category_label: Option<String>,
 }
 
 #[derive(Clone)]
@@ -381,6 +413,8 @@ struct DownloadMeta {
     override_backend: Option<BackendKind>,
     /// Prevents retrying HTML-to-`yt-dlp` fallback more than once per download.
     tried_ytdlp_fallback: bool,
+    /// Whether this grabbed file is selected to start (defaults to `true`).
+    selected: bool,
 }
 
 #[derive(Clone)]
@@ -476,10 +510,15 @@ impl Coordinator {
         let (settings_loaded, warn) = Settings::load(&config.paths.settings_path());
 
         let signing_key = resolve_signing_key(config.verifying_key);
+        let sandbox_config = SandboxConfig {
+            allow_loopback_http: config.allow_loopback_http,
+            host_rewrites: config.resolver_host_rewrites.clone(),
+            ..SandboxConfig::default()
+        };
         let registry = ResolverRegistry::load_for_dir(
             &config.paths.resolvers_dir(),
             signing_key.as_ref(),
-            SandboxConfig::default(),
+            sandbox_config,
         )
         .map_err(|err| anyhow::anyhow!("failed to load embedded resolver baseline: {err}"))?;
 
@@ -741,6 +780,7 @@ impl Coordinator {
                     preset: meta.preset,
                     available_presets: meta.available_presets,
                     status_note: meta.status_note,
+                    selected: meta.selected,
                 });
             }
 
@@ -756,6 +796,8 @@ impl Coordinator {
                 .or(first_badge)
                 .unwrap_or(Badge::Online);
             let extraction_note = stored_meta.as_ref().and_then(|m| m.extraction_note.clone());
+            let custom_dest_dir = stored_meta.as_ref().is_some_and(|m| m.custom_dest_dir);
+            let category_label = stored_meta.as_ref().and_then(|m| m.category_label.clone());
 
             packages.push(PackageView {
                 id: pkg.id,
@@ -765,6 +807,8 @@ impl Coordinator {
                 source,
                 badge,
                 extraction_note,
+                custom_dest_dir,
+                category_label,
                 downloads,
             });
         }
@@ -994,6 +1038,7 @@ impl Coordinator {
                                 let _ = reply.send(BridgeResponse::accepted_catch(download_id.0));
                             }
                         }
+                        self.maybe_auto_sort_completed_download(download_id, package_id);
                         self.log(LogLevel::Info, format!("Completed {filename}"));
                         self.maybe_postprocess_package(package_id).await;
                     }
@@ -1453,7 +1498,7 @@ impl Coordinator {
         } else {
             None
         };
-        let dest_dir = self.settings.default_download_dir.clone();
+        let (category_label, dest_dir) = self.settings.resolve_download_dir(&filename, false);
         let package_id = match self.db.create_package(&NewPackage {
             name: filename.clone(),
             dest_dir,
@@ -1477,6 +1522,8 @@ impl Coordinator {
                 source: Some(SourceKind::Direct),
                 badge: Some(Badge::Online),
                 extraction_note: None,
+                custom_dest_dir: false,
+                category_label: category_label.map(ToString::to_string),
             },
         );
         let record = NewDownload {
@@ -1514,6 +1561,7 @@ impl Coordinator {
                 has_explicit_filename,
                 override_backend: None,
                 tried_ytdlp_fallback: false,
+                selected: true,
             },
         );
         self.pending_catches.insert(
@@ -1591,18 +1639,105 @@ impl Coordinator {
                     .db
                     .list_downloads_for_package(package_id)
                     .unwrap_or_default();
-                for record in records {
-                    if record.state == DownloadState::Grabbed {
-                        self.start_download(record.id).await;
+                let grabbed: Vec<DownloadRecord> = records
+                    .into_iter()
+                    .filter(|record| record.state == DownloadState::Grabbed)
+                    .collect();
+                if grabbed.is_empty() {
+                    return;
+                }
+                let mut selected = Vec::new();
+                let mut unselected = Vec::new();
+                for record in grabbed {
+                    if self.download_selected(record.id) {
+                        selected.push(record.id);
+                    } else {
+                        unselected.push(record.id);
                     }
+                }
+                if selected.is_empty() {
+                    self.log(
+                        LogLevel::Warn,
+                        format!("Package #{package_id} has no selected files to start"),
+                    );
+                    self.toast(
+                        "No files selected",
+                        "Select at least one file in the package before starting",
+                        false,
+                    );
+                    return;
+                }
+                // Remove unselected Grabbed rows before starting so package completion
+                // and archive auto-extraction only see the files that were started.
+                for download_id in unselected {
+                    self.discard_grabbed_download(download_id);
+                }
+                for download_id in selected {
+                    self.start_download(download_id).await;
                 }
             }
             UiCommand::StartAllGrabbed => {
                 let downloads = self.db.list_downloads().unwrap_or_default();
+                let mut grabbed_by_package: BTreeMap<i64, Vec<DownloadRecord>> = BTreeMap::new();
                 for record in downloads {
                     if record.state == DownloadState::Grabbed {
-                        self.start_download(record.id).await;
+                        grabbed_by_package
+                            .entry(record.package_id.0)
+                            .or_default()
+                            .push(record);
                     }
+                }
+                let had_grabbed = !grabbed_by_package.is_empty();
+                let mut started_any = false;
+                for records in grabbed_by_package.into_values() {
+                    let mut selected = Vec::new();
+                    let mut unselected = Vec::new();
+                    for record in records {
+                        if self.download_selected(record.id) {
+                            selected.push(record.id);
+                        } else {
+                            unselected.push(record.id);
+                        }
+                    }
+                    if selected.is_empty() {
+                        // Leave packages with nothing selected untouched in Grabber.
+                        continue;
+                    }
+                    for download_id in unselected {
+                        self.discard_grabbed_download(download_id);
+                    }
+                    for download_id in selected {
+                        self.start_download(download_id).await;
+                        started_any = true;
+                    }
+                }
+                if had_grabbed && !started_any {
+                    self.log(LogLevel::Warn, "No grabbed files are selected to start");
+                    self.toast(
+                        "No files selected",
+                        "Select at least one file in Grabber before starting",
+                        false,
+                    );
+                }
+            }
+            UiCommand::RenameDownload {
+                download_id,
+                new_filename,
+            } => {
+                self.rename_download(download_id, &new_filename);
+            }
+            UiCommand::SetDownloadSelected {
+                download_id,
+                selected,
+            } => {
+                self.set_download_selected(download_id, selected);
+            }
+            UiCommand::SetDownloadsSelected {
+                download_ids,
+                selected,
+            } => {
+                for download_id in download_ids {
+                    self.set_download_selected(download_id, selected);
                 }
             }
             UiCommand::PauseDownload(download_id) => {
@@ -1765,12 +1900,32 @@ impl Coordinator {
                 dest_dir,
                 auto_extract,
             } => {
+                let previous_dest = self
+                    .db
+                    .get_package(package_id)
+                    .ok()
+                    .flatten()
+                    .map(|pkg| pkg.dest_dir);
+                let dest_changed = previous_dest
+                    .as_deref()
+                    .is_some_and(|old| old != dest_dir.as_path());
                 if let Err(err) = self.db.update_package(package_id, &dest_dir, auto_extract) {
                     self.log(
                         LogLevel::Error,
                         format!("Failed to update package #{package_id}: {err}"),
                     );
                     self.toast("Could not update package", err.to_string(), true);
+                } else if dest_changed {
+                    let meta = self.package_meta.entry(package_id).or_default();
+                    meta.custom_dest_dir = true;
+                    meta.category_label = None;
+                    self.log(
+                        LogLevel::Info,
+                        format!(
+                            "Package #{package_id} destination set to {}",
+                            dest_dir.display()
+                        ),
+                    );
                 }
             }
             UiCommand::SetPreset {
@@ -2084,8 +2239,47 @@ impl Coordinator {
         }
     }
 
+    fn resolve_staged_package_dest(&self, package: &StagedPackage) -> (Option<&'static str>, PathBuf) {
+        if !self.settings.auto_sort_by_category {
+            return (None, self.settings.default_download_dir.clone());
+        }
+        match package.downloads.as_slice() {
+            [] => (None, self.settings.default_download_dir.clone()),
+            [single] => {
+                let is_video = single.backend == BackendKind::YtDlp
+                    || package.source == SourceKind::Video;
+                self.settings.resolve_download_dir(&single.filename, is_video)
+            }
+            many => {
+                let mut common: Option<CategoryKind> = None;
+                for item in many {
+                    let is_video = item.backend == BackendKind::YtDlp
+                        || package.source == SourceKind::Video;
+                    let Some(kind) = self.settings.resolve_category(&item.filename, is_video)
+                    else {
+                        // Mixed file types keep the default folder so the folder
+                        // tree is not split across unrelated category directories.
+                        return (None, self.settings.default_download_dir.clone());
+                    };
+                    match common {
+                        None => common = Some(kind),
+                        Some(previous) if previous == kind => {}
+                        Some(_) => return (None, self.settings.default_download_dir.clone()),
+                    }
+                }
+                match common {
+                    Some(kind) => (
+                        Some(kind.label()),
+                        self.settings.category_folders.path(kind).to_path_buf(),
+                    ),
+                    None => (None, self.settings.default_download_dir.clone()),
+                }
+            }
+        }
+    }
+
     fn insert_staged_package(&mut self, package: StagedPackage) -> Vec<DownloadId> {
-        let dest_dir = self.settings.default_download_dir.clone();
+        let (category_label, dest_dir) = self.resolve_staged_package_dest(&package);
         let package_id = match self.db.create_package(&NewPackage {
             name: package.name.clone(),
             dest_dir,
@@ -2107,6 +2301,8 @@ impl Coordinator {
                 source: Some(package.source),
                 badge: Some(package.badge),
                 extraction_note: None,
+                custom_dest_dir: false,
+                category_label: category_label.map(ToString::to_string),
             },
         );
         let mut inserted_ids = Vec::with_capacity(package.downloads.len());
@@ -2135,11 +2331,13 @@ impl Coordinator {
                             },
                             status_note: item.status_note,
                             ephemeral_headers: item.ephemeral_headers,
-                            has_explicit_filename: package.source != SourceKind::Direct
+                            has_explicit_filename: (package.source != SourceKind::Direct
+                                && package.source != SourceKind::Video)
                                 || item.filename.contains('/')
                                 || item.filename.contains('\\'),
                             override_backend: None,
                             tried_ytdlp_fallback: false,
+                            selected: true,
                         },
                     );
                 }
@@ -2182,13 +2380,14 @@ impl Coordinator {
             .clone();
 
         let effective_backend = meta.override_backend.unwrap_or(record.backend);
-        let (dest_dir, filename) = if effective_backend == BackendKind::YtDlp {
-            // Let yt-dlp name media files via `%(title)s [%(id)s].%(ext)s` and persist
-            // the finalized filename back into SQLite upon completion.
-            (pkg.dest_dir.clone(), None)
-        } else if effective_backend == BackendKind::HttpSegmented && !meta.has_explicit_filename {
-            // Let HTTP probing honor Content-Disposition, final redirect path, and Content-Type
-            // extensions instead of pinning the initial URL stub.
+        let auto_filename = !meta.has_explicit_filename
+            && matches!(
+                effective_backend,
+                BackendKind::HttpSegmented | BackendKind::YtDlp
+            );
+        let (dest_dir, filename) = if auto_filename {
+            // Let HTTP probing or yt-dlp choose the finalized filename when the user
+            // has not explicitly renamed the item (or a resolver did not supply one).
             (pkg.dest_dir.clone(), None)
         } else {
             let safe_full = match resolve_safe_child_path(&pkg.dest_dir, &record.filename) {
@@ -2469,9 +2668,293 @@ impl Coordinator {
         }
     }
 
+    fn download_selected(&self, download_id: DownloadId) -> bool {
+        self.download_meta
+            .get(&download_id)
+            .map(|meta| meta.selected)
+            .unwrap_or(true)
+    }
+
+    fn set_download_selected(&mut self, download_id: DownloadId, selected: bool) {
+        let Some(record) = self.db.get_download(download_id).ok().flatten() else {
+            return;
+        };
+        let meta = self
+            .download_meta
+            .entry(download_id)
+            .or_insert_with(|| default_download_meta(&record));
+        meta.selected = selected;
+    }
+
+    fn discard_grabbed_download(&mut self, download_id: DownloadId) {
+        self.download_meta.remove(&download_id);
+        self.live.remove(&download_id);
+        self.active.remove(&download_id);
+        self.removed_part_paths.remove(&download_id);
+        self.pending_catches.remove(&download_id);
+        if let Err(err) = self.db.delete_download(download_id) {
+            self.log(
+                LogLevel::Warn,
+                format!("Failed to remove unselected download #{download_id}: {err}"),
+            );
+        }
+    }
+
+    fn rename_download(&mut self, download_id: DownloadId, new_filename: &str) {
+        let Some(record) = self.db.get_download(download_id).ok().flatten() else {
+            return;
+        };
+        let renamable_state = matches!(
+            record.state,
+            DownloadState::Grabbed | DownloadState::Paused | DownloadState::Failed
+        );
+        if !renamable_state || self.active.contains_key(&download_id) {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "Cannot rename download #{download_id} while it is {}",
+                    record.state.as_str()
+                ),
+            );
+            self.toast(
+                "Cannot rename file",
+                "Files can only be renamed before starting or while paused",
+                true,
+            );
+            return;
+        }
+        let trimmed = new_filename.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .chars()
+                .all(|ch| ch.is_whitespace() || matches!(ch, '.' | '/' | '\\'))
+        {
+            self.log(LogLevel::Warn, "Rejected empty filename rename request");
+            self.toast("Invalid filename", "Enter a valid file name", true);
+            return;
+        }
+        let leaf = sanitize_filename(trimmed);
+        if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains(['/', '\\']) {
+            self.toast("Invalid filename", "Enter a valid file name", true);
+            return;
+        }
+        let persisted_name = match relative_parent_prefix(&record.filename) {
+            Some(prefix) => format!("{prefix}/{leaf}"),
+            None => leaf.clone(),
+        };
+        let Some(pkg) = self.db.get_package(record.package_id).ok().flatten() else {
+            return;
+        };
+        if let Err(err) = resolve_safe_child_path(&pkg.dest_dir, &persisted_name) {
+            self.log(
+                LogLevel::Warn,
+                format!("Rejected unsafe rename for download #{download_id}: {err}"),
+            );
+            self.toast("Invalid filename", err.to_string(), true);
+            return;
+        }
+        if let Err(err) =
+            self.db
+                .update_download_metadata(download_id, None, None, None, Some(&persisted_name))
+        {
+            self.log(
+                LogLevel::Error,
+                format!("Failed to rename download #{download_id}: {err}"),
+            );
+            self.toast("Could not rename file", err.to_string(), true);
+            return;
+        }
+        let old_leaf = leaf_filename(&record.filename).to_string();
+        let siblings = self
+            .db
+            .list_downloads_for_package(pkg.id)
+            .unwrap_or_default();
+        if siblings.len() == 1 && (pkg.name == record.filename || pkg.name == old_leaf) {
+            let new_package_name = if pkg.name == record.filename {
+                persisted_name.clone()
+            } else {
+                leaf.clone()
+            };
+            if let Err(err) = self.db.update_package_name(pkg.id, &new_package_name) {
+                self.log(
+                    LogLevel::Warn,
+                    format!("Renamed file but could not update package name: {err}"),
+                );
+            }
+        }
+        let source_is_video = self.download_meta.get(&download_id).is_some_and(|meta| {
+            meta.override_backend == Some(BackendKind::YtDlp) || meta.source == SourceKind::Video
+        });
+        let is_video = record.backend == BackendKind::YtDlp || source_is_video;
+        let meta = self
+            .download_meta
+            .entry(download_id)
+            .or_insert_with(|| default_download_meta(&record));
+        meta.has_explicit_filename = true;
+        if self.settings.auto_sort_by_category && siblings.len() == 1 {
+            let custom_dest = self
+                .package_meta
+                .get(&pkg.id)
+                .is_some_and(|meta| meta.custom_dest_dir);
+            if !custom_dest {
+                let (label, new_dest_dir) =
+                    self.settings.resolve_download_dir(&persisted_name, is_video);
+                if new_dest_dir != pkg.dest_dir {
+                    if let Err(err) =
+                        self.db.update_package(pkg.id, &new_dest_dir, pkg.auto_extract)
+                    {
+                        self.log(
+                            LogLevel::Warn,
+                            format!(
+                                "Could not update category folder for package #{}: {err}",
+                                pkg.id
+                            ),
+                        );
+                    }
+                }
+                let entry = self.package_meta.entry(pkg.id).or_default();
+                if !entry.custom_dest_dir {
+                    entry.category_label = label.map(ToString::to_string);
+                }
+            }
+        }
+        self.log(LogLevel::Info, format!("Renamed {old_leaf} to {leaf}"));
+    }
+
+    fn maybe_auto_sort_completed_download(
+        &mut self,
+        download_id: DownloadId,
+        package_id: PackageId,
+    ) {
+        if !self.settings.auto_sort_by_category {
+            return;
+        }
+        let Some(pkg) = self.db.get_package(package_id).ok().flatten() else {
+            return;
+        };
+        let records = self
+            .db
+            .list_downloads_for_package(package_id)
+            .unwrap_or_default();
+        if records.len() != 1 {
+            return;
+        }
+        let record = &records[0];
+        if record.id != download_id || record.state != DownloadState::Completed {
+            return;
+        }
+        let meta = self
+            .package_meta
+            .get(&package_id)
+            .cloned()
+            .unwrap_or_default();
+        if meta.custom_dest_dir {
+            return;
+        }
+        let source = meta
+            .source
+            .unwrap_or_else(|| default_download_meta(record).source);
+        if source != SourceKind::Direct {
+            return;
+        }
+        let is_video = record.backend == BackendKind::YtDlp
+            || source == SourceKind::Video
+            || self
+                .download_meta
+                .get(&download_id)
+                .is_some_and(|meta| meta.override_backend == Some(BackendKind::YtDlp));
+        let Some(kind) = self.settings.resolve_category(&record.filename, is_video) else {
+            return;
+        };
+        let target_dir = self.settings.category_folders.path(kind).to_path_buf();
+        if target_dir == pkg.dest_dir {
+            if let Some(meta) = self.package_meta.get_mut(&package_id) {
+                meta.category_label = Some(kind.label().to_string());
+            }
+            return;
+        }
+        let Ok(src_path) = resolve_safe_child_path(&pkg.dest_dir, &record.filename) else {
+            return;
+        };
+        if !to_windows_long_path(&src_path).is_file() {
+            return;
+        }
+        if let Err(err) = std::fs::create_dir_all(to_windows_long_path(&target_dir)) {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "Could not create category folder {}: {err}",
+                    target_dir.display()
+                ),
+            );
+            return;
+        }
+        let leaf = src_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(record.filename.as_str())
+            .to_string();
+        let target_path = unique_path(&target_dir.join(&leaf));
+        if let Err(err) = move_file_with_cross_device_fallback(&src_path, &target_path) {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "Could not auto-sort {} into {}: {err}",
+                    record.filename,
+                    kind.label()
+                ),
+            );
+            return;
+        }
+        let final_leaf = target_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| leaf.clone());
+        if final_leaf != record.filename {
+            let persisted_name = match relative_parent_prefix(&record.filename) {
+                Some(prefix) => format!("{prefix}/{final_leaf}"),
+                None => final_leaf.clone(),
+            };
+            if let Err(err) = self.db.update_download_metadata(
+                download_id,
+                None,
+                None,
+                None,
+                Some(&persisted_name),
+            ) {
+                self.log(
+                    LogLevel::Warn,
+                    format!("Auto-sorted file but could not persist filename: {err}"),
+                );
+            }
+        }
+        if let Err(err) = self.db.update_package(package_id, &target_dir, pkg.auto_extract) {
+            self.log(
+                LogLevel::Warn,
+                format!("Could not persist category folder for package #{package_id}: {err}"),
+            );
+            return;
+        }
+        if let Some(meta) = self.package_meta.get_mut(&package_id) {
+            meta.category_label = Some(kind.label().to_string());
+            meta.custom_dest_dir = false;
+        }
+        self.log(
+            LogLevel::Info,
+            format!("Auto-sorted {final_leaf} into {}", kind.label()),
+        );
+    }
+
     fn apply_settings(&mut self, mut incoming: Settings) {
         // Proxy secrets are only mutated through DPAPI-aware commands.
         incoming.encrypted_proxies = self.settings.encrypted_proxies.clone();
+        // Follow a changed default download folder for any category folders still at
+        // their old defaults, while preserving explicitly customized folders.
+        incoming.category_folders.migrate_default_paths(
+            &self.settings.default_download_dir,
+            &incoming.default_download_dir,
+        );
         incoming.max_connections_per_file = incoming.max_connections_per_file.clamp(1, 32);
         if incoming.max_connections_per_file == 0 {
             incoming.max_connections_per_file = 1;
@@ -2643,11 +3126,69 @@ fn default_download_meta(record: &DownloadRecord) -> DownloadMeta {
         },
         status_note: None,
         ephemeral_headers: None,
-        has_explicit_filename: source != SourceKind::Direct
+        has_explicit_filename: !matches!(source, SourceKind::Direct | SourceKind::Video)
             || record.filename.contains('/')
             || record.filename.contains('\\'),
         override_backend: None,
         tried_ytdlp_fallback: false,
+        selected: true,
+    }
+}
+
+fn relative_parent_prefix(filename: &str) -> Option<String> {
+    let parts: Vec<&str> = filename
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != "." && *part != ".." && !part.contains(':'))
+        .collect();
+    if parts.len() > 1 {
+        Some(parts[..parts.len() - 1].join("/"))
+    } else {
+        None
+    }
+}
+
+fn leaf_filename(filename: &str) -> &str {
+    filename
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(filename)
+}
+
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(18) // EXDEV
+    }
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+fn move_file_with_cross_device_fallback(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_long = to_windows_long_path(src);
+    let dst_long = to_windows_long_path(dst);
+    match std::fs::rename(&src_long, &dst_long) {
+        Ok(()) => Ok(()),
+        Err(err) if is_cross_device_error(&err) => {
+            if let Err(copy_err) = std::fs::copy(&src_long, &dst_long) {
+                let _ = std::fs::remove_file(&dst_long);
+                return Err(copy_err);
+            }
+            if let Err(remove_err) = std::fs::remove_file(&src_long) {
+                let _ = std::fs::remove_file(&dst_long);
+                return Err(remove_err);
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
     }
 }
 
