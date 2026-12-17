@@ -480,3 +480,80 @@ fn test_ctr_counter_block_layout_known_answer() {
     decrypt_ctr_at_offset(&aes_key, &nonce, 21, &mut actual_unaligned);
     assert_eq!(actual_unaligned, expected_block1[5..16]);
 }
+
+#[tokio::test]
+async fn test_mega_folder_decrypts_multi_key_nodes_keyed_by_root_handle() {
+    let share_master_key = [0x44u8; 16];
+    let other_master_key = [0x99u8; 16];
+    let root_key = [0x12u8; 16];
+    let sub_key = [0x34u8; 16];
+    let file_raw_key = [0x56u8; 32];
+    let file_unfolded = unfold_file_key(&file_raw_key);
+
+    // Public share handle ("7L4UzJyT") differs from the root node's own handle ("iegCmKTL"),
+    // and subfolder "7f4WAQBD" carries multiple `/`-separated keys where foreign keys come first.
+    let payload = json!([{
+        "f": [
+            {
+                "h": "iegCmKTL",
+                "p": "GahDlCzB",
+                "t": 1,
+                "a": encrypt_attributes(&root_key, "RootShare"),
+                "k": format!("iegCmKTL:{}", encrypt_node_key(&share_master_key, &root_key)),
+                "s": 0
+            },
+            {
+                "h": "7f4WAQBD",
+                "p": "iegCmKTL",
+                "t": 1,
+                "a": encrypt_attributes(&sub_key, "Bonus"),
+                "k": format!(
+                    "ffQTFRaB:{}/SKgUHTba:{}/iegCmKTL:{}",
+                    encrypt_node_key(&other_master_key, &[0xAAu8; 32]),
+                    encrypt_node_key(&other_master_key, &[0xBBu8; 32]),
+                    encrypt_node_key(&share_master_key, &sub_key)
+                ),
+                "s": 0
+            },
+            {
+                "h": "FILE9999",
+                "p": "7f4WAQBD",
+                "t": 0,
+                "a": encrypt_attributes(&file_unfolded.aes_key, "pack.7z"),
+                "k": format!(
+                    "ffQTFRaB:{}/iegCmKTL:{}",
+                    encrypt_node_key(&other_master_key, &[0xCCu8; 32]),
+                    encrypt_node_key(&share_master_key, &file_raw_key)
+                ),
+                "s": 4096
+            }
+        ]
+    }]);
+
+    let app = Router::new().route(
+        "/cs",
+        post(move || {
+            let payload = payload.clone();
+            async move { Json(payload) }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = MegaApiClient::with_base_url(format!("http://{addr}/cs"));
+    let resolved = client
+        .resolve_folder("7L4UzJyT", &share_master_key, None)
+        .await
+        .expect("multi-key Mega folder should decrypt cleanly using root node handle");
+    assert_eq!(resolved.root_name, "RootShare");
+    assert_eq!(resolved.files.len(), 1);
+    assert_eq!(
+        resolved.files[0].relative_path,
+        std::path::PathBuf::from("Bonus/pack.7z")
+    );
+    assert_eq!(resolved.files[0].size, 4096);
+}

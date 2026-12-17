@@ -419,6 +419,7 @@ struct Coordinator {
     download_meta: HashMap<DownloadId, DownloadMeta>,
     live: HashMap<DownloadId, LiveProgress>,
     active: HashMap<DownloadId, ActiveTask>,
+    removed_part_paths: HashMap<DownloadId, PathBuf>,
     pending_catches: HashMap<DownloadId, PendingCatch>,
     focus_grabber: Arc<AtomicBool>,
     registration_options: RegistrationOptions,
@@ -526,6 +527,7 @@ impl Coordinator {
             download_meta: HashMap::new(),
             live: HashMap::new(),
             active: HashMap::new(),
+            removed_part_paths: HashMap::new(),
             pending_catches: HashMap::new(),
             focus_grabber,
             registration_options,
@@ -969,6 +971,17 @@ impl Coordinator {
                 // Ephemeral browser headers live only for this single transfer.
                 self.wipe_ephemeral_headers(download_id);
                 let pending = self.pending_catches.remove(&download_id);
+                if let Some(part_path) = self.removed_part_paths.remove(&download_id) {
+                    let _ = std::fs::remove_file(to_windows_long_path(&part_path));
+                    if let Some(pending) = pending {
+                        if let Some(reply) = pending.reply {
+                            let _ = reply.send(BridgeResponse::rejected(
+                                "ObserverDL removed the download",
+                            ));
+                        }
+                    }
+                    return;
+                }
                 let record = self.db.get_download(download_id).ok().flatten();
                 let filename = record
                     .as_ref()
@@ -1630,13 +1643,31 @@ impl Coordinator {
                 );
             }
             UiCommand::RemovePackage(package_id) => {
+                let pkg = self.db.get_package(package_id).ok().flatten();
                 let records = self
                     .db
                     .list_downloads_for_package(package_id)
                     .unwrap_or_default();
                 for record in &records {
+                    let part_path = (record.state != DownloadState::Completed)
+                        .then(|| {
+                            pkg.as_ref().and_then(|p| {
+                                resolve_safe_child_path(&p.dest_dir, &record.filename).ok()
+                            })
+                        })
+                        .flatten()
+                        .map(|full| {
+                            let mut s = full.into_os_string();
+                            s.push(".part");
+                            PathBuf::from(s)
+                        });
                     if let Some(task) = self.active.get(&record.id) {
                         task.cancel.cancel();
+                        if let Some(part) = part_path {
+                            self.removed_part_paths.insert(record.id, part);
+                        }
+                    } else if let Some(part) = part_path {
+                        let _ = std::fs::remove_file(to_windows_long_path(&part));
                     }
                     self.live.remove(&record.id);
                     self.download_meta.remove(&record.id);
@@ -1657,8 +1688,26 @@ impl Coordinator {
                 }
             }
             UiCommand::RemoveDownload(download_id) => {
+                let part_path = self
+                    .db
+                    .get_download(download_id)
+                    .ok()
+                    .flatten()
+                    .filter(|record| record.state != DownloadState::Completed)
+                    .and_then(|record| {
+                        let pkg = self.db.get_package(record.package_id).ok().flatten()?;
+                        let full = resolve_safe_child_path(&pkg.dest_dir, &record.filename).ok()?;
+                        let mut s = full.into_os_string();
+                        s.push(".part");
+                        Some(PathBuf::from(s))
+                    });
                 if let Some(task) = self.active.get(&download_id) {
                     task.cancel.cancel();
+                    if let Some(part) = part_path {
+                        self.removed_part_paths.insert(download_id, part);
+                    }
+                } else if let Some(part) = part_path {
+                    let _ = std::fs::remove_file(to_windows_long_path(&part));
                 }
                 self.live.remove(&download_id);
                 self.download_meta.remove(&download_id);

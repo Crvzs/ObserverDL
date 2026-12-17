@@ -561,6 +561,9 @@ impl MegaBackend {
         resolved: &MegaResolvedFile,
         existing_filename: Option<&str>,
     ) -> Result<PathBuf, TransferError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
         let verify_path = part_path.to_path_buf();
         let aes_key = resolved.key.aes_key;
         let nonce = resolved.key.nonce;
@@ -572,6 +575,9 @@ impl MegaBackend {
         .map_err(|err| TransferError::Io(format!("Mega MAC verification task panicked: {err}")))?
         .map_err(|err| TransferError::Io(format!("Mega MAC verification failed to read: {err}")))?;
 
+        if ctx.cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
         if !verified {
             return Err(TransferError::Network(
                 "Mega MAC verification failed".to_string(),

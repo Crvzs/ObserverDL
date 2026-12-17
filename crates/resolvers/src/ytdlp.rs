@@ -275,15 +275,13 @@ impl YtDlpBackend {
         let status = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
+                kill_process_tree(&mut child).await;
                 let _ = stdout_task.await;
                 let _ = stderr_task.await;
                 return Err(TransferError::Cancelled);
             }
             _ = tokio::time::sleep(PROBE_TIMEOUT) => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
+                kill_process_tree(&mut child).await;
                 let _ = stdout_task.await;
                 let _ = stderr_task.await;
                 return Err(TransferError::Network("yt-dlp probe timed out".to_string()));
@@ -419,8 +417,7 @@ impl YtDlpBackend {
             let next = tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => {
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
+                    kill_process_tree(&mut child).await;
                     let _ = stderr_task.await;
                     if !last_segments.is_empty() {
                         let _ = ctx.db.save_segments(req.id, &last_segments, last_downloaded);
@@ -433,8 +430,7 @@ impl YtDlpBackend {
                 Ok(0) => break,
                 Ok(_) => {}
                 Err(err) => {
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
+                    kill_process_tree(&mut child).await;
                     let _ = stderr_task.await;
                     return Err(TransferError::Network(format!(
                         "failed to read yt-dlp progress output: {err}"
@@ -486,8 +482,7 @@ impl YtDlpBackend {
         let status = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
+                kill_process_tree(&mut child).await;
                 let _ = stderr_task.await;
                 if !last_segments.is_empty() {
                     let _ = ctx.db.save_segments(req.id, &last_segments, last_downloaded);
@@ -597,6 +592,29 @@ impl TransferBackend for YtDlpBackend {
         }
         result
     }
+}
+
+/// Terminates `child` and its entire descendant process tree.
+///
+/// On Windows, `yt-dlp.exe` is a PyInstaller one-file executable that spawns a
+/// child Python `yt-dlp.exe` (and `ffmpeg.exe`). Calling `child.start_kill()`
+/// alone only kills the bootloader parent, leaving the child downloading in the
+/// background. `taskkill /PID <pid> /T /F` cleanly tears down the whole tree.
+async fn kill_process_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut kill_cmd = Command::new("taskkill.exe");
+        kill_cmd
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = tokio::time::timeout(Duration::from_secs(3), kill_cmd.status()).await;
+    }
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
 }
 
 fn validate_ytdlp_url(url: &str) -> Result<(), TransferError> {

@@ -393,6 +393,9 @@ impl HttpSegmentedBackend {
         total_bytes: u64,
         existing_filename: Option<&str>,
     ) -> Result<PathBuf, TransferError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
         let finalized = PartFileWriter::finalize_rename(part_path, final_path)
             .map_err(|err| TransferError::Io(format!("failed to finalize .part rename: {err}")))?;
 

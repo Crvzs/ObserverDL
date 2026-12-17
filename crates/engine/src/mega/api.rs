@@ -127,6 +127,20 @@ impl MegaApiClient {
         let folder_resp: RawFolderResponse = serde_json::from_value(resp)
             .map_err(|e| TransferError::Network(format!("invalid Mega folder response: {e}")))?;
 
+        let node_handles: HashSet<&str> = folder_resp.f.iter().map(|n| n.h.as_str()).collect();
+        let root_node_handle = folder_resp
+            .f
+            .iter()
+            .find(|n| {
+                n.t == 1
+                    && n.p
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .is_none_or(|p| !node_handles.contains(p))
+            })
+            .or_else(|| folder_resp.f.iter().find(|n| n.t == 1))
+            .map(|n| n.h.clone());
+
         let mut decoded_nodes = Vec::with_capacity(folder_resp.f.len());
         for raw in folder_resp.f {
             if raw.t != 0 && raw.t != 1 {
@@ -139,51 +153,15 @@ impl MegaApiClient {
                 TransferError::Network(format!("Mega node {} missing attributes field", raw.h))
             })?;
 
-            let enc_key_b64 = extract_node_key_b64(raw_k, folder_handle)?;
-            let plain_key = decrypt_node_key(master_key, enc_key_b64).map_err(|e| {
-                TransferError::Network(format!("failed to decrypt Mega node key {}: {e}", raw.h))
-            })?;
-
-            let (aes_key, raw_file_key) = match raw.t {
-                0 => {
-                    let key32: [u8; 32] = plain_key.try_into().map_err(|v: Vec<u8>| {
-                        TransferError::Network(format!(
-                            "expected 32-byte Mega file key for node {}, got {} bytes",
-                            raw.h,
-                            v.len()
-                        ))
-                    })?;
-                    (unfold_file_key(&key32).aes_key, Some(key32))
-                }
-                1 => {
-                    let aes_key = match plain_key.len() {
-                        16 => {
-                            let mut arr = [0u8; 16];
-                            arr.copy_from_slice(&plain_key);
-                            arr
-                        }
-                        32 => {
-                            let key32: [u8; 32] = plain_key.try_into().expect("length checked");
-                            unfold_file_key(&key32).aes_key
-                        }
-                        len => {
-                            return Err(TransferError::Network(format!(
-                                "unexpected folder key length {len} for node {}",
-                                raw.h
-                            )));
-                        }
-                    };
-                    (aes_key, None)
-                }
-                _ => unreachable!("filtered non-file/non-folder nodes above"),
-            };
-
-            let decrypted_name = decrypt_attributes(&aes_key, raw_a).map_err(|e| {
-                TransferError::Network(format!(
-                    "failed to decrypt Mega attributes for {}: {e}",
-                    raw.h
-                ))
-            })?;
+            let (decrypted_name, raw_file_key) = decrypt_folder_node(
+                master_key,
+                &raw.h,
+                raw.t,
+                raw_k,
+                raw_a,
+                root_node_handle.as_deref(),
+                folder_handle,
+            )?;
             let sanitized_name = sanitize_filename(&decrypted_name);
 
             decoded_nodes.push(DecodedNode {
@@ -337,19 +315,125 @@ fn parse_file_response(
     })
 }
 
-fn extract_node_key_b64<'a>(k_field: &'a str, folder_handle: &str) -> Result<&'a str, TransferError> {
-    let prefix = format!("{folder_handle}:");
-    for entry in k_field.split('/') {
-        if let Some(rest) = entry.strip_prefix(&prefix) {
-            return Ok(rest);
+fn candidate_node_keys<'a>(
+    k_field: &'a str,
+    root_handle: Option<&str>,
+    folder_handle: &str,
+) -> Result<Vec<&'a str>, TransferError> {
+    let entries: Vec<&str> = k_field
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if entries.is_empty() {
+        return Err(TransferError::Network("empty Mega node key field".into()));
+    }
+
+    let mut ordered: Vec<&'a str> = Vec::with_capacity(entries.len());
+    let mut push_unique = |b64: &'a str| {
+        if !b64.is_empty() && !ordered.contains(&b64) {
+            ordered.push(b64);
+        }
+    };
+
+    // Priority 1: key tagged with the shared root folder node's handle (Mega's standard format).
+    if let Some(root) = root_handle {
+        let prefix = format!("{root}:");
+        for &entry in &entries {
+            if let Some(rest) = entry.strip_prefix(&prefix) {
+                push_unique(rest);
+            }
         }
     }
-    let first = k_field
-        .split('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| TransferError::Network("empty Mega node key field".into()))?;
-    Ok(first.split_once(':').map_or(first, |(_, rest)| rest))
+
+    // Priority 2: key tagged with the public folder share handle from the URL.
+    let share_prefix = format!("{folder_handle}:");
+    for &entry in &entries {
+        if let Some(rest) = entry.strip_prefix(&share_prefix) {
+            push_unique(rest);
+        }
+    }
+
+    // Priority 3: try any remaining `/`-separated key entries as fallback.
+    for &entry in &entries {
+        let b64 = entry.split_once(':').map_or(entry, |(_, rest)| rest);
+        push_unique(b64);
+    }
+
+    if ordered.is_empty() {
+        return Err(TransferError::Network("empty Mega node key field".into()));
+    }
+    Ok(ordered)
+}
+
+fn decrypt_folder_node(
+    master_key: &[u8; 16],
+    node_handle: &str,
+    node_type: u8,
+    raw_k: &str,
+    raw_a: &str,
+    root_handle: Option<&str>,
+    folder_handle: &str,
+) -> Result<(String, Option<[u8; 32]>), TransferError> {
+    let candidates = candidate_node_keys(raw_k, root_handle, folder_handle)?;
+    let mut last_err: Option<TransferError> = None;
+
+    for enc_key_b64 in candidates {
+        let plain_key = match decrypt_node_key(master_key, enc_key_b64) {
+            Ok(k) => k,
+            Err(e) => {
+                last_err = Some(TransferError::Network(format!(
+                    "failed to decrypt Mega node key {node_handle}: {e}"
+                )));
+                continue;
+            }
+        };
+
+        let (aes_key, raw_file_key) = match node_type {
+            0 => {
+                let Ok(key32): Result<[u8; 32], _> = plain_key.try_into() else {
+                    last_err = Some(TransferError::Network(format!(
+                        "expected 32-byte Mega file key for node {node_handle}"
+                    )));
+                    continue;
+                };
+                (unfold_file_key(&key32).aes_key, Some(key32))
+            }
+            1 => match plain_key.len() {
+                16 => {
+                    let mut arr = [0u8; 16];
+                    arr.copy_from_slice(&plain_key);
+                    (arr, None)
+                }
+                32 => {
+                    let key32: [u8; 32] = plain_key.try_into().expect("length checked");
+                    (unfold_file_key(&key32).aes_key, None)
+                }
+                len => {
+                    last_err = Some(TransferError::Network(format!(
+                        "unexpected folder key length {len} for node {node_handle}"
+                    )));
+                    continue;
+                }
+            },
+            _ => continue,
+        };
+
+        match decrypt_attributes(&aes_key, raw_a) {
+            Ok(name) => return Ok((name, raw_file_key)),
+            Err(e) => {
+                last_err = Some(TransferError::Network(format!(
+                    "failed to decrypt Mega attributes for {node_handle}: {e}"
+                )));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        TransferError::Network(format!(
+            "failed to decrypt Mega attributes for {node_handle}"
+        ))
+    }))
 }
 
 fn build_resolved_folder(

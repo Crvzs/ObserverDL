@@ -283,7 +283,7 @@ fn extract_zip(set: &ArchiveSet, opts: &ExtractOptions) -> Result<ExtractResult,
         let entry = archive
             .by_index_data(idx)
             .map_err(|e| map_zip_error(e, opts.password.is_some()))?;
-        if entry.encrypted() {
+        if entry.encrypted() && !entry.is_dir() {
             any_encrypted = true;
         }
         let raw_name = entry
@@ -381,11 +381,15 @@ fn map_7z_error(
 ) -> ArchiveError {
     match err {
         sevenz_rust2::Error::PasswordRequired => ArchiveError::PasswordRequired,
-        sevenz_rust2::Error::MaybeBadPassword(_) => {
-            if had_password {
-                ArchiveError::WrongPassword
+        sevenz_rust2::Error::MaybeBadPassword(inner) => {
+            if encrypted_context {
+                if had_password {
+                    ArchiveError::WrongPassword
+                } else {
+                    ArchiveError::PasswordRequired
+                }
             } else {
-                ArchiveError::PasswordRequired
+                ArchiveError::Corrupt(format!("7z decompression failed: {inner}"))
             }
         }
         sevenz_rust2::Error::ChecksumVerificationFailed
@@ -441,7 +445,7 @@ fn extract_7z(set: &ArchiveSet, opts: &ExtractOptions) -> Result<ExtractResult, 
     let mut archive_reader = match ArchiveReader::new(reader, password) {
         Ok(r) => r,
         Err(e) => {
-            let encrypted_header = had_password && sevenz_header_requires_password(&set.all_volumes);
+            let encrypted_header = sevenz_header_requires_password(&set.all_volumes);
             return Err(map_7z_error(e, had_password, encrypted_header));
         }
     };
@@ -450,7 +454,7 @@ fn extract_7z(set: &ArchiveSet, opts: &ExtractOptions) -> Result<ExtractResult, 
     let mut validated = Vec::with_capacity(archive_reader.archive().files.len());
     let mut any_encrypted = false;
     for (idx, entry) in archive_reader.archive().files.iter().enumerate() {
-        if archive_reader.archive().is_file_encrypted(idx) {
+        if !entry.is_directory() && archive_reader.archive().is_file_encrypted(idx) {
             any_encrypted = true;
             if !had_password {
                 return Err(ArchiveError::PasswordRequired);
@@ -715,4 +719,39 @@ pub fn extract_archive_set(
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_7z_maybe_bad_password_only_prompts_when_archive_is_encrypted() {
+        let err = sevenz_rust2::Error::MaybeBadPassword(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "decode error",
+        ));
+        assert!(matches!(
+            map_7z_error(err, false, false),
+            ArchiveError::Corrupt(_)
+        ));
+
+        let err2 = sevenz_rust2::Error::MaybeBadPassword(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "decode error",
+        ));
+        assert!(matches!(
+            map_7z_error(err2, false, true),
+            ArchiveError::PasswordRequired
+        ));
+
+        let err3 = sevenz_rust2::Error::MaybeBadPassword(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "decode error",
+        ));
+        assert!(matches!(
+            map_7z_error(err3, true, true),
+            ArchiveError::WrongPassword
+        ));
+    }
 }
