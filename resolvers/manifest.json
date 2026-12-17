@@ -4,32 +4,32 @@
     {
       "id": "mediafire",
       "path": "mediafire.lua",
-      "version": "0.1.0",
-      "sha256": "8225a46eb220dcc8a36ce2dedc6676f7d8ec86eb067b97b194b71c18d676c023"
+      "version": "1.0.0",
+      "sha256": "2b76dc8de1549e4ad99844b389febe4fb53bcfa635393332f143298490d76ad7"
     },
     {
       "id": "gofile",
       "path": "gofile.lua",
-      "version": "0.1.0",
-      "sha256": "5973e80cfba17e1de98f1f1c0846d563c12037da2608c2741e4f288fe94ff060"
+      "version": "1.0.0",
+      "sha256": "938fcbe4d224e5e2d9ee9e784dad38b6695c0c5e8138d33fb87132f10cba8a7d"
     },
     {
       "id": "pixeldrain",
       "path": "pixeldrain.lua",
-      "version": "0.1.0",
-      "sha256": "5b8c4c95e6ed3b59e85dbe0c194054137fbe9f1a579dd8746052288aee8fca4b"
+      "version": "1.0.0",
+      "sha256": "388fc9b7de1841158ae060a99563969d984268e3fdc2f147a7e04320ee302e77"
     },
     {
       "id": "google_drive",
       "path": "google_drive.lua",
-      "version": "0.1.0",
-      "sha256": "4016aaada1a07d57b430698cfeb1d8de572ff07e3f9e33dbe204d36e6e58ecd3"
+      "version": "1.0.0",
+      "sha256": "063e5620729c21b59599a03b199381463d02b642fc80c21f6d74d8ae2c94963b"
     },
     {
       "id": "1fichier",
       "path": "1fichier.lua",
-      "version": "0.1.0",
-      "sha256": "13f7a787b7e8b444eebd95c13299e0a2e467546cdfffc6a20d5d4198df080f29"
+      "version": "1.0.0",
+      "sha256": "f2e78ad90fd44ed9db7f557f2694199cfde8613b1fac98a6fabcf8fdfda82f67"
     }
   ],
   "yt_dlp": {
