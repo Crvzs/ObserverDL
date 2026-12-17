@@ -1551,9 +1551,12 @@ name = "observerdl-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
+ "ed25519-dalek",
  "observerdl-core",
  "observerdl-engine",
+ "observerdl-resolvers",
  "sha2 0.10.9",
  "tempfile",
  "tokio",

@@ -1,15 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
 use clap::{CommandFactory, Parser, Subcommand};
+use ed25519_dalek::VerifyingKey;
 use observerdl_core::branding;
 use observerdl_core::db::Database;
 use observerdl_core::dpapi;
 use observerdl_core::model::{
-    BackendKind, DownloadId, DownloadState, NewDownload, NewPackage, PackageId,
+    BackendKind, DownloadId, DownloadState, EphemeralRequestHeaders, NewDownload, NewPackage,
+    PackageId,
 };
 use observerdl_core::paths::AppPaths;
 use observerdl_core::sanitize::{resolve_safe_child_path, sanitize_filename};
@@ -25,6 +27,12 @@ use observerdl_engine::mega::{link::MegaLink, MegaBackend};
 use observerdl_engine::netwatch::NetworkChangeWatcher;
 use observerdl_engine::proxy::{ProxyEntry, ProxyPool};
 use observerdl_engine::throttle::SpeedLimiter;
+use observerdl_resolvers::{
+    compiled_public_key, is_video_url, parse_verifying_key, BundleUpdater, BundleUpdaterConfig,
+    InstallOptions, MediaToolManager, ResolverOutput, ResolverRegistry, SandboxConfig,
+    SignedManifest, ToolKind, UpdateOutcome, YtDlpBackend, YtDlpPreset,
+    DEFAULT_BUNDLE_BASE_URL,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -68,6 +76,12 @@ enum Commands {
         /// Delete archive volume files after successful extraction.
         #[arg(long)]
         delete_archives: bool,
+        /// Force the yt-dlp video/audio backend, optionally overriding the executable path.
+        #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
+        ytdlp: Option<String>,
+        /// yt-dlp quality/format preset (best, 1080p, 720p, audio).
+        #[arg(long, value_name = "PRESET", default_value = "best")]
+        format: String,
     },
     /// Show persisted packages and downloads from SQLite.
     Status,
@@ -98,6 +112,45 @@ enum Commands {
         #[arg(long)]
         delete_archives: bool,
     },
+    /// List or update sandboxed Lua hoster resolvers.
+    Resolvers {
+        #[command(subcommand)]
+        action: ResolverCommands,
+    },
+    /// Resolve a hoster URL to direct download item(s) without downloading.
+    Resolve {
+        /// Hoster URL to resolve.
+        url: String,
+    },
+    /// Inspect or install on-demand yt-dlp and LGPL ffmpeg helper tools.
+    Tools {
+        #[command(subcommand)]
+        action: ToolCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ResolverCommands {
+    /// List the active resolver bundle and loaded scripts.
+    List,
+    /// Check for and install a newer Ed25519-signed resolver bundle.
+    Update {
+        /// Override the bundle base URL hosting manifest.json, .sig, and tarball.
+        #[arg(long, value_name = "URL")]
+        source_url: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ToolCommands {
+    /// Show whether yt-dlp and ffmpeg resolve from PATH or the managed tools directory.
+    Status,
+    /// Download and install checksum-verified yt-dlp and LGPL ffmpeg from the signed manifest.
+    Install {
+        /// Override the manifest base URL hosting manifest.json and .sig.
+        #[arg(long, value_name = "URL")]
+        source_url: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -117,6 +170,8 @@ struct ResolvedPaths {
     is_portable: bool,
     settings_path: PathBuf,
     db_path: PathBuf,
+    resolvers_dir: PathBuf,
+    tools_dir: PathBuf,
 }
 
 impl ResolvedPaths {
@@ -126,6 +181,8 @@ impl ResolvedPaths {
                 is_portable: root.join("portable.flag").exists(),
                 settings_path: root.join("settings.json"),
                 db_path: root.join("state.db"),
+                resolvers_dir: root.join("resolvers"),
+                tools_dir: root.join("tools"),
             });
         }
 
@@ -134,8 +191,100 @@ impl ResolvedPaths {
             is_portable: paths.is_portable,
             settings_path: paths.settings_path(),
             db_path: paths.db_path(),
+            resolvers_dir: paths.resolvers_dir(),
+            tools_dir: paths.tools_dir(),
         })
     }
+}
+
+/// Debug-build-only test overrides read from environment variables.
+///
+/// Release builds ignore these variables entirely and always use the compiled
+/// Ed25519 public key with HTTPS-only transport.
+#[derive(Debug, Clone, Default)]
+struct TestOverrides {
+    public_key_hex: Option<String>,
+    host_rewrites: BTreeMap<String, String>,
+}
+
+impl TestOverrides {
+    fn load() -> anyhow::Result<Self> {
+        let mut overrides = Self::default();
+        #[cfg(debug_assertions)]
+        {
+            if let Ok(key) = std::env::var("OBSERVERDL_TEST_RESOLVER_PUBKEY") {
+                let trimmed = key.trim();
+                if !trimmed.is_empty() {
+                    // Validate eagerly so malformed keys fail clearly.
+                    parse_verifying_key(trimmed)
+                        .map_err(|err| anyhow::anyhow!("invalid OBSERVERDL_TEST_RESOLVER_PUBKEY: {err}"))?;
+                    overrides.public_key_hex = Some(trimmed.to_string());
+                }
+            }
+            if let Ok(raw) = std::env::var("OBSERVERDL_TEST_HTTP_REWRITE") {
+                if !raw.trim().is_empty() {
+                    overrides.host_rewrites = parse_host_rewrites(&raw)?;
+                }
+            }
+        }
+        Ok(overrides)
+    }
+
+    fn verifying_key(&self) -> anyhow::Result<VerifyingKey> {
+        match &self.public_key_hex {
+            Some(hex) => parse_verifying_key(hex)
+                .map_err(|err| anyhow::anyhow!("invalid test resolver public key: {err}")),
+            None => Ok(compiled_public_key()),
+        }
+    }
+
+    fn loopback_allowed(&self) -> bool {
+        self.public_key_hex.is_some() || !self.host_rewrites.is_empty()
+    }
+
+    fn sandbox_config(&self) -> SandboxConfig {
+        let mut config = SandboxConfig::default();
+        if self.loopback_allowed() {
+            config.allow_loopback_http = true;
+            config.host_rewrites = self.host_rewrites.clone();
+        }
+        config
+    }
+}
+
+fn parse_host_rewrites(raw: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut rewrites = BTreeMap::new();
+    for part in raw.split([';', ',']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (from, to) = part
+            .split_once('=')
+            .with_context(|| format!("invalid OBSERVERDL_TEST_HTTP_REWRITE entry '{part}'"))?;
+        let from = from.trim().trim_end_matches('/');
+        let to = to.trim().trim_end_matches('/');
+        if from.is_empty() || to.is_empty() {
+            bail!("invalid OBSERVERDL_TEST_HTTP_REWRITE entry '{part}'");
+        }
+        rewrites.insert(from.to_string(), to.to_string());
+    }
+    Ok(rewrites)
+}
+
+fn rewrite_with_map(url: &str, rewrites: &BTreeMap<String, String>) -> String {
+    for (from, to) in rewrites {
+        let prefix = from.trim_end_matches('/');
+        if url == prefix {
+            return to.trim_end_matches('/').to_string();
+        }
+        if let Some(rest) = url.strip_prefix(prefix) {
+            if rest.starts_with('/') || rest.starts_with('?') {
+                return format!("{}{}", to.trim_end_matches('/'), rest);
+            }
+        }
+    }
+    url.to_string()
 }
 
 #[tokio::main]
@@ -149,6 +298,8 @@ async fn main() -> anyhow::Result<()> {
         println!("Portable: {}", paths.is_portable);
         println!("Settings: {}", paths.settings_path.display());
         println!("Database: {}", paths.db_path.display());
+        println!("Resolvers: {}", paths.resolvers_dir.display());
+        println!("Tools: {}", paths.tools_dir.display());
         return Ok(());
     }
 
@@ -168,6 +319,21 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let overrides = TestOverrides::load()?;
+
+    if let Commands::Resolvers { action } = command {
+        handle_resolvers_command(action, &paths, &overrides).await?;
+        return Ok(());
+    }
+    if let Commands::Resolve { url } = command {
+        handle_resolve_command(&url, &paths, &overrides).await?;
+        return Ok(());
+    }
+    if let Commands::Tools { action } = command {
+        handle_tools_command(action, &paths, &overrides).await?;
+        return Ok(());
+    }
+
     let db = Arc::new(Database::open(&paths.db_path)?);
     let recovered = db.recover_interrupted_downloads()?;
     if recovered > 0 {
@@ -182,6 +348,8 @@ async fn main() -> anyhow::Result<()> {
             speed_limit_kbps,
             auto_extract,
             delete_archives,
+            ytdlp,
+            format,
         } => {
             let dest_dir = output_dir.unwrap_or_else(|| settings.default_download_dir.clone());
             std::fs::create_dir_all(&dest_dir).with_context(|| {
@@ -193,6 +361,7 @@ async fn main() -> anyhow::Result<()> {
             let proxy_pool = load_proxy_pool(&settings)?;
             let effective_delete_archives =
                 delete_archives || settings.delete_archives_after_extract;
+            let video_route_requested = ytdlp.is_some() || is_video_url(&url);
 
             let (pkg_id, run_status) = match MegaLink::parse(&url) {
                 Ok(MegaLink::Folder { .. }) => {
@@ -307,43 +476,119 @@ async fn main() -> anyhow::Result<()> {
                     (pkg_id, status)
                 }
                 Err(_) => {
-                    let http_pool = settings.proxy_pool_apply_to_http.then_some(proxy_pool);
-                    let backend = HttpSegmentedBackend::with_proxy_pool(http_pool);
-                    if !backend.can_handle(&url) {
-                        bail!(
-                            "unsupported URL scheme (expected http://, https://, or mega.nz link): {url}"
+                    if video_route_requested {
+                        let preset = YtDlpPreset::parse(&format).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "unsupported format preset '{format}' (expected best, 1080p, 720p, or audio)"
+                            )
+                        })?;
+                        let manager = MediaToolManager::new(&paths.tools_dir);
+                        let executable =
+                            resolve_ytdlp_executable(ytdlp.as_deref(), &paths.tools_dir)?;
+                        let ffmpeg_dir = manager
+                            .resolve_ffmpeg()
+                            .and_then(|tool| tool.path.parent().map(Path::to_path_buf));
+                        let backend = build_ytdlp_backend(&executable, preset, ffmpeg_dir);
+
+                        let initial_filename = derive_initial_filename(&url);
+                        let pkg_id = db.create_package(&NewPackage {
+                            name: initial_filename.clone(),
+                            dest_dir: dest_dir.clone(),
+                            auto_extract,
+                        })?;
+                        let dl_id = db.add_download(&NewDownload {
+                            package_id: pkg_id,
+                            url: url.clone(),
+                            filename: initial_filename,
+                            backend: BackendKind::YtDlp,
+                            state: DownloadState::Queued,
+                            total_bytes: None,
+                        })?;
+
+                        println!(
+                            "Queued yt-dlp download #{dl_id} (preset={}) -> {}",
+                            preset.as_str(),
+                            dest_dir.display()
                         );
+                        let req = TransferRequest {
+                            id: dl_id,
+                            url,
+                            dest_dir,
+                            filename: None,
+                            max_connections,
+                            min_split_bytes: settings.min_split_bytes,
+                            ephemeral_headers: None,
+                        };
+                        let status =
+                            execute_transfer(Arc::clone(&db), &backend, req, speed_limit_bps)
+                                .await?;
+                        (pkg_id, status)
+                    } else {
+                        let registry = load_registry(&paths, &overrides)?;
+                        if registry.find_for_url(&url).is_some() {
+                            let backend = HttpSegmentedBackend::with_proxy_pool(
+                                settings.proxy_pool_apply_to_http.then_some(proxy_pool),
+                            );
+                            run_hoster_download(
+                                Arc::clone(&db),
+                                &backend,
+                                registry,
+                                &url,
+                                HosterDownloadParams {
+                                    dest_dir: &dest_dir,
+                                    auto_extract,
+                                    min_split_bytes: settings.min_split_bytes,
+                                    max_connections,
+                                    speed_limit_bps,
+                                },
+                            )
+                            .await?
+                        } else {
+                            let http_pool =
+                                settings.proxy_pool_apply_to_http.then_some(proxy_pool);
+                            let backend = HttpSegmentedBackend::with_proxy_pool(http_pool);
+                            if !backend.can_handle(&url) {
+                                bail!(
+                                    "unsupported URL scheme (expected http://, https://, or mega.nz link): {url}"
+                                );
+                            }
+
+                            let initial_filename = derive_initial_filename(&url);
+                            let pkg_id = db.create_package(&NewPackage {
+                                name: initial_filename.clone(),
+                                dest_dir: dest_dir.clone(),
+                                auto_extract,
+                            })?;
+                            let dl_id = db.add_download(&NewDownload {
+                                package_id: pkg_id,
+                                url: url.clone(),
+                                filename: initial_filename,
+                                backend: BackendKind::HttpSegmented,
+                                state: DownloadState::Queued,
+                                total_bytes: None,
+                            })?;
+
+                            println!("Queued download #{dl_id} -> {}", dest_dir.display());
+                            let req = TransferRequest {
+                                id: dl_id,
+                                url,
+                                dest_dir,
+                                filename: None,
+                                max_connections,
+                                min_split_bytes: settings.min_split_bytes,
+                                ephemeral_headers: None,
+                            };
+                            let status = execute_transfer(
+                                Arc::clone(&db),
+                                &backend,
+                                req,
+                                speed_limit_bps,
+                            )
+                            .await?;
+
+                            (pkg_id, status)
+                        }
                     }
-
-                    let initial_filename = derive_initial_filename(&url);
-                    let pkg_id = db.create_package(&NewPackage {
-                        name: initial_filename.clone(),
-                        dest_dir: dest_dir.clone(),
-                        auto_extract,
-                    })?;
-                    let dl_id = db.add_download(&NewDownload {
-                        package_id: pkg_id,
-                        url: url.clone(),
-                        filename: initial_filename,
-                        backend: BackendKind::HttpSegmented,
-                        state: DownloadState::Queued,
-                        total_bytes: None,
-                    })?;
-
-                    println!("Queued download #{dl_id} -> {}", dest_dir.display());
-                    let req = TransferRequest {
-                        id: dl_id,
-                        url,
-                        dest_dir,
-                        filename: None,
-                        max_connections,
-                        min_split_bytes: settings.min_split_bytes,
-                        ephemeral_headers: None,
-                    };
-                    let status =
-                        execute_transfer(Arc::clone(&db), &backend, req, speed_limit_bps).await?;
-
-                    (pkg_id, status)
                 }
             };
 
@@ -420,9 +665,25 @@ async fn main() -> anyhow::Result<()> {
                     let backend = MegaBackend::new(proxy_pool, net_watcher);
                     execute_transfer(Arc::clone(&db), &backend, req, speed_limit_bps).await?
                 }
-                BackendKind::YtDlp | BackendKind::Torrent => {
+                BackendKind::YtDlp => {
+                    let manager = MediaToolManager::new(&paths.tools_dir);
+                    let executable = manager
+                        .resolve_yt_dlp()
+                        .map(|tool| tool.path)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "yt-dlp is not installed; run: observerdl-cli tools install"
+                            )
+                        })?;
+                    let ffmpeg_dir = manager
+                        .resolve_ffmpeg()
+                        .and_then(|tool| tool.path.parent().map(Path::to_path_buf));
+                    let backend = build_ytdlp_backend(&executable, YtDlpPreset::Best, ffmpeg_dir);
+                    execute_transfer(Arc::clone(&db), &backend, req, speed_limit_bps).await?
+                }
+                BackendKind::Torrent => {
                     bail!(
-                        "download #{} uses unsupported backend '{}' in M2 CLI",
+                        "download #{} uses unsupported backend '{}' in CLI",
                         dl.id,
                         dl.backend
                     );
@@ -457,10 +718,356 @@ async fn main() -> anyhow::Result<()> {
             .await?;
             print_extract_outcome(pkg_id, outcome);
         }
-        Commands::Proxies { .. } => unreachable!("handled prior to database initialization"),
+        Commands::Proxies { .. }
+        | Commands::Resolvers { .. }
+        | Commands::Resolve { .. }
+        | Commands::Tools { .. } => {
+            unreachable!("handled prior to database initialization")
+        }
     }
 
     Ok(())
+}
+
+fn load_registry(
+    paths: &ResolvedPaths,
+    overrides: &TestOverrides,
+) -> anyhow::Result<ResolverRegistry> {
+    let key = overrides.verifying_key()?;
+    let config = overrides.sandbox_config();
+    ResolverRegistry::load_with_config(&paths.resolvers_dir, &key, config)
+        .map_err(|err| anyhow::anyhow!("failed to load resolver registry: {err}"))
+}
+
+async fn handle_resolvers_command(
+    action: ResolverCommands,
+    paths: &ResolvedPaths,
+    overrides: &TestOverrides,
+) -> anyhow::Result<()> {
+    match action {
+        ResolverCommands::List => {
+            let registry = load_registry(paths, overrides)?;
+            println!("Resolver bundle: {}", registry.bundle_version());
+            println!("Resolvers ({}):", registry.entries().len());
+            for entry in registry.entries() {
+                println!(
+                    "  - {} {} [{}] domains={} path={}",
+                    entry.meta.id,
+                    entry.meta.version,
+                    entry.source.as_str(),
+                    entry.meta.domains.join(","),
+                    entry.path
+                );
+            }
+        }
+        ResolverCommands::Update { source_url } => {
+            let registry = load_registry(paths, overrides)?;
+            let current_version = registry.bundle_version().to_string();
+            let base_url = source_url.unwrap_or_else(|| DEFAULT_BUNDLE_BASE_URL.to_string());
+            let config = BundleUpdaterConfig {
+                base_url,
+                public_key: overrides.verifying_key()?,
+                allow_loopback_http: overrides.loopback_allowed(),
+            };
+            let updater = BundleUpdater::new(config)?;
+            match updater
+                .update_into(&paths.resolvers_dir, &current_version)
+                .await?
+            {
+                UpdateOutcome::UpToDate { version } => {
+                    println!("Resolver bundle is up to date (version {version}).");
+                }
+                UpdateOutcome::Installed { version, scripts } => {
+                    println!(
+                        "Installed resolver bundle {version} (scripts: {}).",
+                        scripts.join(", ")
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_resolve_command(
+    url: &str,
+    paths: &ResolvedPaths,
+    overrides: &TestOverrides,
+) -> anyhow::Result<()> {
+    let registry = load_registry(paths, overrides)?;
+    let url_owned = url.to_string();
+    let output = tokio::task::spawn_blocking(move || registry.resolve(&url_owned))
+        .await
+        .context("resolver task failed")?
+        .map_err(|err| anyhow::anyhow!("resolver error: {err}"))?;
+    match output {
+        ResolverOutput::Items(items) => {
+            println!("Resolved {} item(s):", items.len());
+            for item in &items {
+                let size = item
+                    .size
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "unknown".to_string());
+                println!(
+                    "  - {} | size={} | group={} | url={}",
+                    item.filename,
+                    size,
+                    item.group.as_deref().unwrap_or("-"),
+                    item.url
+                );
+                for (name, value) in &item.headers {
+                    let lower = name.to_ascii_lowercase();
+                    if lower == "cookie" || lower == "authorization" {
+                        println!("    header {name}: <redacted>");
+                    } else {
+                        println!("    header {name}: {value}");
+                    }
+                }
+            }
+        }
+        ResolverOutput::Failure(failure) => {
+            bail!("resolver failed ({}): {}", failure.kind, failure.message);
+        }
+    }
+    Ok(())
+}
+
+async fn handle_tools_command(
+    action: ToolCommands,
+    paths: &ResolvedPaths,
+    overrides: &TestOverrides,
+) -> anyhow::Result<()> {
+    match action {
+        ToolCommands::Status => {
+            let manager = MediaToolManager::new(&paths.tools_dir);
+            println!("Tools directory: {}", manager.tools_dir().display());
+            match manager.resolve_yt_dlp() {
+                Some(tool) => println!(
+                    "yt-dlp: {} [{}]",
+                    tool.path.display(),
+                    tool.origin.as_str()
+                ),
+                None => println!("yt-dlp: not installed"),
+            }
+            match manager.resolve_ffmpeg() {
+                Some(tool) => println!(
+                    "ffmpeg: {} [{}]",
+                    tool.path.display(),
+                    tool.origin.as_str()
+                ),
+                None => println!("ffmpeg: not installed"),
+            }
+        }
+        ToolCommands::Install { source_url } => {
+            let base_url = source_url.unwrap_or_else(|| DEFAULT_BUNDLE_BASE_URL.to_string());
+            let config = BundleUpdaterConfig {
+                base_url,
+                public_key: overrides.verifying_key()?,
+                allow_loopback_http: overrides.loopback_allowed(),
+            };
+            let updater = BundleUpdater::new(config)?;
+            let verified = updater.fetch_verified_manifest().await?;
+            let manifest = rewrite_manifest_tool_urls(verified.manifest, &overrides.host_rewrites);
+            let manager = MediaToolManager::new(&paths.tools_dir);
+            let options = InstallOptions {
+                allow_loopback_http: overrides.loopback_allowed(),
+                ..InstallOptions::default()
+            };
+            for kind in [ToolKind::YtDlp, ToolKind::Ffmpeg] {
+                let report = manager
+                    .install_from_manifest(&manifest, kind, options.clone())
+                    .await?;
+                println!(
+                    "Installed {} {} -> {} (license={}, {} bytes)",
+                    report.kind.label(),
+                    report.version,
+                    report.path.display(),
+                    report.license,
+                    report.downloaded_bytes
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_manifest_tool_urls(
+    mut manifest: SignedManifest,
+    rewrites: &BTreeMap<String, String>,
+) -> SignedManifest {
+    if rewrites.is_empty() {
+        return manifest;
+    }
+    if let Some(tool) = &mut manifest.yt_dlp {
+        tool.url = rewrite_with_map(&tool.url, rewrites);
+    }
+    if let Some(tool) = &mut manifest.ffmpeg_lgpl {
+        tool.url = rewrite_with_map(&tool.url, rewrites);
+    }
+    manifest
+}
+
+struct HosterDownloadParams<'a> {
+    dest_dir: &'a Path,
+    auto_extract: bool,
+    min_split_bytes: u64,
+    max_connections: usize,
+    speed_limit_bps: Option<u64>,
+}
+
+async fn run_hoster_download(
+    db: Arc<Database>,
+    backend: &HttpSegmentedBackend,
+    registry: ResolverRegistry,
+    url: &str,
+    params: HosterDownloadParams<'_>,
+) -> anyhow::Result<(PackageId, TransferRunStatus)> {
+    let HosterDownloadParams {
+        dest_dir,
+        auto_extract,
+        min_split_bytes,
+        max_connections,
+        speed_limit_bps,
+    } = params;
+    let url_owned = url.to_string();
+    let output = tokio::task::spawn_blocking(move || registry.resolve(&url_owned))
+        .await
+        .context("resolver task failed")?
+        .map_err(|err| anyhow::anyhow!("resolver error: {err}"))?;
+    let items = match output {
+        ResolverOutput::Items(items) => items,
+        ResolverOutput::Failure(failure) => {
+            bail!(
+                "resolver failed ({}): {}",
+                failure.kind,
+                failure.message
+            );
+        }
+    };
+    if items.is_empty() {
+        bail!("resolver returned no downloadable items for {url}");
+    }
+
+    let package_name = if items.len() == 1 {
+        items[0].filename.clone()
+    } else {
+        items
+            .iter()
+            .find_map(|item| item.group.clone())
+            .unwrap_or_else(|| derive_initial_filename(url))
+    };
+    let pkg_id = db.create_package(&NewPackage {
+        name: package_name.clone(),
+        dest_dir: dest_dir.to_path_buf(),
+        auto_extract,
+    })?;
+    println!(
+        "Resolved {url} via Lua resolver -> package #{pkg_id} \"{package_name}\" ({} item(s))",
+        items.len()
+    );
+
+    let mut requests = Vec::with_capacity(items.len());
+    for item in items {
+        let filename = item.filename.clone();
+        let dl_id = db.add_download(&NewDownload {
+            package_id: pkg_id,
+            url: item.url.clone(),
+            filename: filename.clone(),
+            backend: BackendKind::HttpSegmented,
+            state: DownloadState::Queued,
+            total_bytes: item.size,
+        })?;
+        println!(
+            "Queued download #{dl_id} ({filename}) -> {}",
+            dest_dir.display()
+        );
+        requests.push(TransferRequest {
+            id: dl_id,
+            url: item.url,
+            dest_dir: dest_dir.to_path_buf(),
+            filename: Some(filename),
+            max_connections,
+            min_split_bytes,
+            ephemeral_headers: ephemeral_headers_from_item(&item.headers),
+        });
+    }
+
+    let cancel = CancellationToken::new();
+    let sig_task = spawn_ctrl_c_listener(cancel.clone());
+    let status = run_transfer_batch(
+        Arc::clone(&db),
+        backend,
+        requests,
+        speed_limit_bps,
+        cancel,
+    )
+    .await?;
+    sig_task.abort();
+    Ok((pkg_id, status))
+}
+
+fn ephemeral_headers_from_item(headers: &BTreeMap<String, String>) -> Option<EphemeralRequestHeaders> {
+    let mut result = EphemeralRequestHeaders::default();
+    for (name, value) in headers {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "referer" | "referrer" => result.referer = Some(value.clone()),
+            "user-agent" => result.user_agent = Some(value.clone()),
+            "cookie" => result.cookie = Some(value.clone()),
+            _ => {}
+        }
+    }
+    if result.referer.is_none() && result.user_agent.is_none() && result.cookie.is_none() {
+        None
+    } else {
+        Some(result)
+    }
+}
+
+fn resolve_ytdlp_executable(explicit: Option<&str>, tools_dir: &Path) -> anyhow::Result<PathBuf> {
+    if let Some(path) = explicit {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    let manager = MediaToolManager::new(tools_dir);
+    manager
+        .resolve_yt_dlp()
+        .map(|tool| tool.path)
+        .ok_or_else(|| {
+            anyhow::anyhow!("yt-dlp is not installed; run: observerdl-cli tools install (or pass --ytdlp=PATH)")
+        })
+}
+
+fn build_ytdlp_backend(
+    executable: &Path,
+    preset: YtDlpPreset,
+    ffmpeg_dir: Option<PathBuf>,
+) -> YtDlpBackend {
+    #[cfg(all(windows, debug_assertions))]
+    {
+        if executable
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
+        {
+            let mut prefix: Vec<String> = [
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ]
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect();
+            prefix.push(executable.to_string_lossy().into_owned());
+            return YtDlpBackend::with_command_prefix("powershell.exe", prefix, preset)
+                .with_ffmpeg_location(ffmpeg_dir);
+        }
+    }
+    YtDlpBackend::with_preset(executable.to_path_buf(), preset)
+        .with_ffmpeg_location(ffmpeg_dir)
 }
 
 fn handle_proxies_command(
