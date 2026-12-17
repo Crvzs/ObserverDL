@@ -1,0 +1,47 @@
+{
+  "bundle_version": "1.0.0",
+  "scripts": [
+    {
+      "id": "mediafire",
+      "path": "mediafire.lua",
+      "version": "0.1.0",
+      "sha256": "8225a46eb220dcc8a36ce2dedc6676f7d8ec86eb067b97b194b71c18d676c023"
+    },
+    {
+      "id": "gofile",
+      "path": "gofile.lua",
+      "version": "0.1.0",
+      "sha256": "5973e80cfba17e1de98f1f1c0846d563c12037da2608c2741e4f288fe94ff060"
+    },
+    {
+      "id": "pixeldrain",
+      "path": "pixeldrain.lua",
+      "version": "0.1.0",
+      "sha256": "5b8c4c95e6ed3b59e85dbe0c194054137fbe9f1a579dd8746052288aee8fca4b"
+    },
+    {
+      "id": "google_drive",
+      "path": "google_drive.lua",
+      "version": "0.1.0",
+      "sha256": "4016aaada1a07d57b430698cfeb1d8de572ff07e3f9e33dbe204d36e6e58ecd3"
+    },
+    {
+      "id": "1fichier",
+      "path": "1fichier.lua",
+      "version": "0.1.0",
+      "sha256": "13f7a787b7e8b444eebd95c13299e0a2e467546cdfffc6a20d5d4198df080f29"
+    }
+  ],
+  "yt_dlp": {
+    "version": "2026.12.01",
+    "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.01/yt-dlp.exe",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "license": "Unlicense"
+  },
+  "ffmpeg_lgpl": {
+    "version": "7.1-lgpl",
+    "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "license": "LGPL-3.0-or-later"
+  }
+}

@@ -1,0 +1,2 @@
+resolvers/*.lua text eol=lf
+resolvers/manifest.json text eol=lf

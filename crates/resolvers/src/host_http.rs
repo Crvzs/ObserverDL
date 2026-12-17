@@ -172,19 +172,24 @@ impl HostHttp {
     }
 
     fn rewrite_url(&self, url: &str) -> String {
-        for (from, to) in &self.config.host_rewrites {
-            let prefix = from.trim_end_matches('/');
-            if url == prefix {
-                return to.trim_end_matches('/').to_string();
-            }
-            if let Some(rest) = url.strip_prefix(prefix) {
-                if rest.starts_with('/') || rest.starts_with('?') {
-                    return format!("{}{}", to.trim_end_matches('/'), rest);
-                }
+        rewrite_url_with_map(url, &self.config.host_rewrites)
+    }
+}
+
+/// Rewrites the leading origin of `url` using a test-only origin rewrite map.
+pub(crate) fn rewrite_url_with_map(url: &str, rewrites: &BTreeMap<String, String>) -> String {
+    for (from, to) in rewrites {
+        let prefix = from.trim_end_matches('/');
+        if url == prefix {
+            return to.trim_end_matches('/').to_string();
+        }
+        if let Some(rest) = url.strip_prefix(prefix) {
+            if rest.starts_with('/') || rest.starts_with('?') {
+                return format!("{}{}", to.trim_end_matches('/'), rest);
             }
         }
-        url.to_string()
     }
+    url.to_string()
 }
 
 fn validate_header(name: &str, value: &str) -> Result<(), HostHttpError> {

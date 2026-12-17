@@ -1,9 +1,25 @@
 //! Locked-down Lua hoster resolvers, Ed25519 signed bundles, and on-demand media tools.
 
+pub mod bundle;
+pub mod embedded;
 mod host_http;
+pub mod manifest;
+pub mod registry;
 pub mod sandbox;
 pub mod types;
 
+pub use bundle::{
+    build_bundle_tarball, extract_bundle_scripts, install_verified_bundle, BundleError,
+    BundleUpdater, BundleUpdaterConfig, UpdateOutcome, VerifiedManifest, DEFAULT_BUNDLE_BASE_URL,
+};
+pub use embedded::{embedded_manifest, embedded_script_source, EMBEDDED_MANIFEST_JSON};
+pub use manifest::{
+    compiled_public_key, encode_signature_hex, is_lgpl_license, parse_signing_key,
+    parse_verifying_key, sha256_hex, sign_manifest_bytes, validate_script_path, validate_tool_url,
+    verify_manifest_bytes, verifying_key_hex, ManifestError, ManifestPolicy, ScriptEntry,
+    SignedManifest, ToolEntry, EMBEDDED_PUBLIC_KEY_HEX,
+};
+pub use registry::{ResolverEntry, ResolverError, ResolverRegistry, ScriptSource};
 pub use sandbox::{LuaSandbox, LuaScript, SandboxConfig, SandboxError};
 pub use types::{
     ResolverFailure, ResolverFailureKind, ResolverItem, ResolverMeta, ResolverOutput,
