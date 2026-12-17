@@ -732,6 +732,7 @@ impl ObserverApp {
         let mut select_matching = false;
         let mut install_media_tools = false;
         let mut set_preset: Option<(DownloadId, YtDlpPreset)> = None;
+        let mut clipboard_empty_notice = false;
 
         theme::card_frame().show(ui, |ui| {
             let badge_color = badge_color(package.badge);
@@ -859,6 +860,8 @@ impl ObserverApp {
                         Some(TextMenuAction::Paste) => {
                             if let Some(clipboard_text) = read_clipboard_nonempty() {
                                 filter_text = normalize_single_line(&clipboard_text);
+                            } else {
+                                clipboard_empty_notice = true;
                             }
                         }
                         Some(TextMenuAction::Clear) => filter_text.clear(),
@@ -983,6 +986,18 @@ impl ObserverApp {
             }
         });
 
+        if clipboard_empty_notice {
+            self.notify_clipboard_empty();
+        }
+        if (remove_package || start_package)
+            && self
+                .rename_download
+                .as_ref()
+                .is_some_and(|(id, _)| all_ids.contains(id))
+        {
+            self.rename_download = None;
+            self.rename_focus = None;
+        }
         if remove_package {
             self.dispatch(UiCommand::RemovePackage(package.id));
         }
@@ -1944,10 +1959,16 @@ impl ObserverApp {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     for kind in CategoryKind::ALL {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(kind.label().to_ascii_uppercase())
-                                    .font(theme::mono(8.5))
-                                    .color(BONE_100),
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(86.0, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(kind.label().to_ascii_uppercase())
+                                            .font(theme::mono(8.5))
+                                            .color(BONE_100),
+                                    );
+                                },
                             );
                             let all_exts = kind.extensions().join(", ");
                             let hint_label = ui.label(
@@ -2957,6 +2978,7 @@ impl DirNode {
             let header_id = egui::Id::new(("grabber-dir", package_id.0, depth, name.as_str()));
             let ids = child.all_ids();
             let all_selected = child.all_selected();
+            let any_selected = child.any_selected();
             let mut toggle: Option<(Vec<DownloadId>, bool)> = None;
             let state = egui::collapsing_header::CollapsingState::load_with_default_open(
                 ui.ctx(),
@@ -2966,7 +2988,13 @@ impl DirNode {
             state
                 .show_header(ui, |ui| {
                     let mut checked = all_selected;
-                    if ui.add(egui::Checkbox::new(&mut checked, "")).changed() {
+                    if ui
+                        .add(
+                            egui::Checkbox::new(&mut checked, "")
+                                .indeterminate(any_selected && !all_selected),
+                        )
+                        .changed()
+                    {
                         toggle = Some((ids, checked));
                     }
                     ui.label(
@@ -3008,6 +3036,11 @@ impl DirNode {
         }
         self.files.iter().all(|file| file.selected)
             && self.dirs.values().all(DirNode::all_selected)
+    }
+
+    fn any_selected(&self) -> bool {
+        self.files.iter().any(|file| file.selected)
+            || self.dirs.values().any(DirNode::any_selected)
     }
 }
 
@@ -3052,11 +3085,16 @@ fn menu_item(ui: &mut Ui, label: &str, enabled: bool) -> bool {
     let text = RichText::new(label)
         .font(theme::mono(9.5))
         .color(if enabled { BONE_100 } else { BONE_700 });
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(text).min_size(Vec2::new(136.0, 24.0)),
-    )
-    .clicked()
+    let clicked = ui
+        .add_enabled(
+            enabled,
+            egui::Button::new(text).min_size(Vec2::new(136.0, 24.0)),
+        )
+        .clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
 }
 
 fn add_links_context_menu(ui: &mut Ui, has_text: bool, action: &mut Option<AddLinksMenuAction>) {

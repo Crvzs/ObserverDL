@@ -2745,6 +2745,14 @@ impl Coordinator {
         let Some(pkg) = self.db.get_package(record.package_id).ok().flatten() else {
             return;
         };
+        if persisted_name == record.filename {
+            let meta = self
+                .download_meta
+                .entry(download_id)
+                .or_insert_with(|| default_download_meta(&record));
+            meta.has_explicit_filename = true;
+            return;
+        }
         if let Err(err) = resolve_safe_child_path(&pkg.dest_dir, &persisted_name) {
             self.log(
                 LogLevel::Warn,
@@ -2791,6 +2799,7 @@ impl Coordinator {
             .entry(download_id)
             .or_insert_with(|| default_download_meta(&record));
         meta.has_explicit_filename = true;
+        let mut final_dest_dir = pkg.dest_dir.clone();
         if self.settings.auto_sort_by_category && siblings.len() == 1 {
             let custom_dest = self
                 .package_meta
@@ -2810,11 +2819,40 @@ impl Coordinator {
                                 pkg.id
                             ),
                         );
+                    } else {
+                        final_dest_dir = new_dest_dir;
                     }
                 }
                 let entry = self.package_meta.entry(pkg.id).or_default();
                 if !entry.custom_dest_dir {
                     entry.category_label = label.map(ToString::to_string);
+                }
+            }
+        }
+        if record.state != DownloadState::Grabbed {
+            if let (Ok(old_full), Ok(new_full)) = (
+                resolve_safe_child_path(&pkg.dest_dir, &record.filename),
+                resolve_safe_child_path(&final_dest_dir, &persisted_name),
+            ) {
+                let mut old_part_os = old_full.into_os_string();
+                old_part_os.push(".part");
+                let old_part = PathBuf::from(old_part_os);
+                let mut new_part_os = new_full.into_os_string();
+                new_part_os.push(".part");
+                let new_part = PathBuf::from(new_part_os);
+                if old_part != new_part && to_windows_long_path(&old_part).is_file() {
+                    let moved = new_part
+                        .parent()
+                        .map(|parent| std::fs::create_dir_all(to_windows_long_path(parent)))
+                        .transpose()
+                        .and_then(|_| {
+                            move_file_with_cross_device_fallback(&old_part, &new_part)
+                        })
+                        .is_ok();
+                    if !moved {
+                        let _ = std::fs::remove_file(to_windows_long_path(&old_part));
+                        let _ = self.db.save_segments(download_id, &[], 0);
+                    }
                 }
             }
         }

@@ -761,14 +761,15 @@ fn derive_probed_filename(explicit: Option<&str>, probe: &YtDlpProbeResult) -> S
 }
 
 fn output_template(dest_dir: &Path, explicit_filename: Option<&str>) -> String {
-    let dir = dest_dir.to_string_lossy();
+    let dir = dest_dir.to_string_lossy().replace('%', "%%");
     if let Some(name) = explicit_filename {
         let sanitized = sanitize_filename(name.trim());
         let stem = Path::new(&sanitized)
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "video".to_string());
+            .unwrap_or_else(|| "video".to_string())
+            .replace('%', "%%");
         format!("{dir}/{stem}.%(ext)s")
     } else {
         format!("{dir}/%(title)s [%(id)s].%(ext)s")
@@ -836,4 +837,19 @@ fn summarize_stderr(stderr: &str) -> String {
         .copied()
         .unwrap_or_else(|| lines[lines.len() - 1]);
     chosen.chars().take(400).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_template_escapes_percent_in_explicit_filename_and_dir() {
+        let dir = Path::new(r"C:\Users\100% Real\Videos");
+        let tpl = output_template(dir, Some("100% Speedrun %(title)s.mp4"));
+        assert_eq!(
+            tpl,
+            r"C:\Users\100%% Real\Videos/100%% Speedrun %%(title)s.%(ext)s"
+        );
+    }
 }
