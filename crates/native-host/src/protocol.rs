@@ -72,9 +72,9 @@ impl From<io::Error> for FrameError {
 }
 
 /// Volatile best-effort wipe of a string buffer used for ephemeral secrets.
-pub fn wipe_string(secret: &mut String) {
-    // SAFETY: `secret` owns a valid mutable UTF-8 buffer; zeroing bytes yields
-    // a valid UTF-8 string and matches the wipe strategy used for passwords.
+pub fn wipe_string(secret: &mut str) {
+    // SAFETY: `secret` is a valid mutable UTF-8 buffer; zeroing bytes yields a
+    // valid UTF-8 string and matches the wipe strategy used for passwords.
     unsafe {
         for byte in secret.as_bytes_mut() {
             std::ptr::write_volatile(byte, 0);

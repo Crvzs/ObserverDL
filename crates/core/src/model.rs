@@ -334,4 +334,21 @@ mod tests {
         assert!(!dbg_some.contains("token=xyz"));
         assert!(dbg_some.contains("<redacted>"));
     }
+
+    #[test]
+    fn test_ephemeral_headers_wipe_zeroes_cookie_bytes() {
+        let mut headers = EphemeralRequestHeaders {
+            referer: Some("https://portal.test/".into()),
+            user_agent: Some("BridgeTest/1.0".into()),
+            cookie: Some("session=wipe-me".into()),
+        };
+        let cookie_ptr = headers.cookie.as_ref().unwrap().as_ptr();
+        let cookie_len = headers.cookie.as_ref().unwrap().len();
+        headers.wipe();
+        // SAFETY: `headers` still owns the cookie buffer until it is dropped.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(cookie_ptr, cookie_len);
+            assert!(bytes.iter().all(|byte| *byte == 0));
+        }
+    }
 }

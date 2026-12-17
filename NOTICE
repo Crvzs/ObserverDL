@@ -1,0 +1,68 @@
+ObserverDL Notices
+==================
+
+ObserverDL is an independent, MIT-licensed project. It is **not affiliated with,
+endorsed by, sponsored by, or connected to** JDownloader, AppWork, Mega, Google,
+Microsoft, Mozilla, FFmpeg, yt-dlp, or any file hoster named in its resolver
+scripts or documentation. Third-party product names are used only descriptively.
+
+First-party source code
+-----------------------
+All source code in this repository (`crates/`, `extension/`, `installer/`,
+`scripts/`, `resolvers/`) is licensed under the MIT License; see `LICENSE`.
+
+Observer OS lineage
+-------------------
+The visual language, theme tokens, bundled typefaces, screenshot harness, and
+Windows per-user release-packaging conventions are adapted from the same
+author's MIT-licensed Audio-Music-Converter project
+(https://github.com/Crvzs/Audio-Music-Converter) and the Observer OS site at
+https://crvzs.xyz. No code or assets from unrelated third-party download
+managers are included.
+
+Typefaces
+---------
+Fraunces and Archivo are used under the SIL Open Font License 1.1
+(`crates/app/assets/fonts/OFL-Fraunces.txt`, `OFL-Archivo.txt`). Departure Mono
+is used under the MIT License (`crates/app/assets/fonts/LICENSE-DepartureMono.txt`).
+All three font families are bundled with ObserverDL together with their license
+texts.
+
+Rust crates
+-----------
+ObserverDL's native binaries are built from the Rust crates listed in
+`THIRD_PARTY.md`, each under its own license. The list is generated from
+`Cargo.lock` filtered to the 64-bit Windows build.
+
+Browser extension
+-----------------
+The unpacked Manifest V3 browser extension in `extension/` is vanilla
+JavaScript/CSS/HTML written for this project with no bundled third-party
+libraries and is covered by the MIT License. `extension/chromium/manifest.json`
+contains a fixed RSA-2048 public key used solely to derive a deterministic
+unpacked extension ID; no private key is stored in this repository.
+
+On-demand media tools: yt-dlp
+-----------------------------
+`yt-dlp` is **not** bundled in the repository, installer, or portable zip.
+ObserverDL can download a checksum-verified `yt-dlp` executable on explicit
+user request (Settings -> Install Media Tools) or use an existing copy on
+`PATH`. `yt-dlp` is distributed under the Unlicense
+(https://github.com/yt-dlp/yt-dlp/blob/master/LICENSE).
+
+On-demand media tools: FFmpeg (LGPL)
+------------------------------------
+FFmpeg is **not** bundled in the repository, installer, or portable zip.
+ObserverDL can download a checksum-verified **LGPL** build of FFmpeg on explicit
+user request or use an existing copy on `PATH`. ObserverDL runs `ffmpeg.exe` as
+a separate child process and does not link against it.
+
+- License: GNU Lesser General Public License, version 2.1 or later.
+- The verified release manifest records the exact version, source URL, and
+  SHA-256 checksums of the on-demand `ffmpeg` build; GPL/non-free builds are
+  rejected.
+- The corresponding-source written offer is in `SOURCE-OFFER.md`.
+
+"FFmpeg" is a trademark of Fabrice Bellard, originator of the FFmpeg project.
+"yt-dlp" is a trademark of its respective contributors. This project is not
+affiliated with or endorsed by either project.

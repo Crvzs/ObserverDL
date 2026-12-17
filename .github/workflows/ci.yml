@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  windows:
+    name: tests, clippy, extension manifests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests (all features)
+        run: cargo test --workspace --all-features
+
+      - name: Tests (default features)
+        run: cargo test --workspace
+
+      - name: Clippy (all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Validate extension manifests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($browser in @("chromium", "firefox")) {
+            $root = Join-Path "extension" $browser
+            $manifestPath = Join-Path $root "manifest.json"
+            $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+            if ($manifest.manifest_version -ne 3) { throw "$manifestPath is not Manifest V3" }
+            if ($browser -eq "chromium") {
+              if (-not $manifest.key) { throw "chromium manifest missing deterministic key" }
+            } else {
+              if ($manifest.browser_specific_settings.gecko.id -ne "observerdl@crvzs.xyz") {
+                throw "firefox manifest gecko.id mismatch"
+              }
+            }
+            $bg = if ($manifest.background.service_worker) {
+              $manifest.background.service_worker
+            } else {
+              $manifest.background.scripts[0]
+            }
+            if (-not (Test-Path (Join-Path $root $bg))) { throw "$manifestPath missing background script $bg" }
+            $popup = $manifest.action.default_popup
+            if (-not (Test-Path (Join-Path $root $popup))) { throw "$manifestPath missing popup $popup" }
+            foreach ($prop in $manifest.icons.PSObject.Properties) {
+              $icon = Join-Path $root $prop.Value
+              if (-not (Test-Path $icon)) { throw "$manifestPath missing icon $($prop.Value)" }
+            }
+          }
+          Write-Host "Extension manifests validated."
+
+      - name: Validate release script syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "scripts/build-release.ps1").Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Host $_.Message }
+            throw "scripts/build-release.ps1 has $($errors.Count) parse error(s)"
+          }
+          Write-Host "scripts/build-release.ps1 parsed cleanly."

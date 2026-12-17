@@ -151,7 +151,7 @@ fn base_snapshot() -> UiSnapshot {
         paths: base_paths(),
         browser_host: BrowserHostView {
             host_exe: PathBuf::from(r"C:\Users\Alex\AppData\Local\ObserverDL\observerdl-native-host.exe"),
-            manifest_dir: PathBuf::from(r"C:\Users\Alex\AppData\Roaming\ObserverDL\native-host"),
+            manifest_dir: PathBuf::from(r"C:\Users\Alex\AppData\Roaming\observerdl\ObserverDL\native-host"),
             entries: observerdl_native_host::registration::BrowserKind::ALL
                 .iter()
                 .map(|browser| BrowserHostEntryView {

@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: Crvzs.ObserverDL
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Crvzs
+PublisherUrl: https://github.com/Crvzs/ObserverDL
+PublisherSupportUrl: https://github.com/Crvzs/ObserverDL/issues
+PackageName: ObserverDL
+PackageUrl: https://github.com/Crvzs/ObserverDL
+License: MIT
+LicenseUrl: https://github.com/Crvzs/ObserverDL/blob/main/LICENSE
+ShortDescription: Fast, private, zero-telemetry Windows download manager with modern LinkGrabber and browser catching.
+Description: >-
+  ObserverDL is a modern Windows 10/11 download manager built in Rust with an
+  Observer OS interface. It supports segmented crash-safe HTTP downloads, public
+  Mega files and folders, popular file hosters through sandboxed Lua resolvers,
+  on-demand yt-dlp and LGPL FFmpeg, archive auto-extraction, and a Manifest V3
+  browser bridge with ephemeral in-memory session cookies. No account, no
+  telemetry, and no background network checks on a fresh install.
+Moniker: observerdl
+Tags:
+  - download-manager
+  - downloader
+  - mega
+  - linkgrabber
+  - browser-extension
+  - http
+  - windows
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
