@@ -13,7 +13,7 @@ use eframe::egui::{
 use observerdl_core::branding;
 use observerdl_core::model::{BackendKind, DownloadId, DownloadState, PackageId, SegmentState};
 use observerdl_core::sanitize::resolve_safe_child_path;
-use observerdl_core::settings::Settings;
+use observerdl_core::settings::{CategoryKind, Settings};
 use observerdl_resolvers::YtDlpPreset;
 
 use crate::coordinator::{CoordinatorHandle, UiCommand};
@@ -22,8 +22,8 @@ use crate::snapshot::{
     LogEntry, LogLevel, PackageView, SourceKind, UiSnapshot, View,
 };
 use crate::theme::{
-    self, alpha, bone, ButtonKind, BLOOD, BONE_100, BONE_300, BONE_500, INK_700, INK_800, INK_850,
-    INK_900, INK_950, SODIUM, VERDIGRIS, YELLOW,
+    self, alpha, bone, ButtonKind, BLOOD, BONE_100, BONE_300, BONE_500, BONE_700, INK_700, INK_800,
+    INK_850, INK_900, INK_950, SODIUM, VERDIGRIS, YELLOW,
 };
 use crate::tray::{self, TrayAction};
 use crate::urls::{extract_http_urls, ClipboardFilter};
@@ -56,6 +56,12 @@ pub struct ObserverApp {
     force_quit: bool,
     minimized_to_tray_notified: bool,
     focus_on_first_frame: bool,
+    /// Active inline rename edit: `(download_id, editable leaf filename)`.
+    rename_download: Option<(DownloadId, String)>,
+    /// Download that should receive keyboard focus on the next frame.
+    rename_focus: Option<DownloadId>,
+    /// Per-package file name filters in the Grabber.
+    grabber_filters: HashMap<PackageId, String>,
 }
 
 impl ObserverApp {
@@ -94,6 +100,9 @@ impl ObserverApp {
             force_quit: false,
             minimized_to_tray_notified: false,
             focus_on_first_frame: false,
+            rename_download: None,
+            rename_focus: None,
+            grabber_filters: HashMap::new(),
         }
     }
 
@@ -129,6 +138,9 @@ impl ObserverApp {
             force_quit: false,
             minimized_to_tray_notified: false,
             focus_on_first_frame: false,
+            rename_download: None,
+            rename_focus: None,
+            grabber_filters: HashMap::new(),
         }
     }
 
@@ -197,6 +209,14 @@ impl ObserverApp {
                 is_error: true,
             });
         }
+    }
+
+    fn notify_clipboard_empty(&mut self) {
+        self.dispatch(UiCommand::Notify {
+            title: "Clipboard empty".to_string(),
+            body: "The clipboard is empty or could not be read".to_string(),
+            is_error: false,
+        });
     }
 
     /// Renders a full Observer OS frame. Public so the screenshot harness can
@@ -512,6 +532,12 @@ impl ObserverApp {
             .collect::<Vec<_>>();
         let total_files: usize = grabber.iter().map(|p| p.downloads.len()).sum();
         let total_bytes: u64 = grabber.iter().map(PackageView::total_bytes).sum();
+        let any_selected_grabbed = grabber.iter().any(|package| {
+            package
+                .downloads
+                .iter()
+                .any(|download| download.state == DownloadState::Grabbed && download.selected)
+        });
 
         egui::ScrollArea::vertical()
             .id_salt("grabber-scroll")
@@ -549,6 +575,41 @@ impl ObserverApp {
                         response.request_focus();
                         self.focus_add_links = false;
                     }
+                    let has_add_text = !self.add_links_text.is_empty();
+                    let mut add_menu_action: Option<AddLinksMenuAction> = None;
+                    response.context_menu(|ui| {
+                        add_links_context_menu(ui, has_add_text, &mut add_menu_action);
+                    });
+                    match add_menu_action {
+                        Some(AddLinksMenuAction::Paste) => {
+                            if let Some(clipboard_text) = read_clipboard_nonempty() {
+                                append_clipboard_text(&mut self.add_links_text, &clipboard_text);
+                            } else {
+                                self.notify_clipboard_empty();
+                            }
+                        }
+                        Some(AddLinksMenuAction::PasteAndStage) => {
+                            if let Some(clipboard_text) = read_clipboard_nonempty() {
+                                if extract_http_urls(&clipboard_text).is_empty() {
+                                    self.dispatch(UiCommand::Notify {
+                                        title: "No links found".to_string(),
+                                        body: "The clipboard text does not contain an http:// or https:// URL".to_string(),
+                                        is_error: true,
+                                    });
+                                } else {
+                                    self.dispatch(UiCommand::AddLinks(clipboard_text));
+                                    self.view = View::Grabber;
+                                }
+                            } else {
+                                self.notify_clipboard_empty();
+                            }
+                        }
+                        Some(AddLinksMenuAction::Copy) => {
+                            let _ = write_clipboard_text(&self.add_links_text);
+                        }
+                        Some(AddLinksMenuAction::Clear) => self.add_links_text.clear(),
+                        None => {}
+                    }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let text = self.add_links_text.trim().to_string();
@@ -563,7 +624,7 @@ impl ObserverApp {
                             ui,
                             "Start All Grabbed",
                             ButtonKind::Secondary,
-                            !grabber.is_empty(),
+                            !grabber.is_empty() && any_selected_grabbed,
                         )
                         .clicked()
                         {
@@ -634,6 +695,44 @@ impl ObserverApp {
             .iter()
             .any(|d| d.backend == BackendKind::YtDlp)
             && !self.snapshot.tools.has_ytdlp();
+        let total_count = package.downloads.len();
+        let selected_count = package
+            .downloads
+            .iter()
+            .filter(|d| d.selected)
+            .count();
+        let selected_bytes: u64 = package
+            .downloads
+            .iter()
+            .filter(|d| d.selected)
+            .filter_map(|d| d.total_bytes)
+            .sum();
+        let selected_grabbed = package
+            .downloads
+            .iter()
+            .filter(|d| d.state == DownloadState::Grabbed && d.selected)
+            .count();
+        let all_ids: Vec<DownloadId> = package.downloads.iter().map(|d| d.id).collect();
+        let is_multi_file = total_count > 1;
+        let filter_supported = total_count >= 8;
+        let mut filter_text = if filter_supported {
+            self.grabber_filters
+                .get(&package.id)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut remove_package = false;
+        let mut start_package = false;
+        let mut choose_folder = false;
+        let mut auto_extract_changed: Option<bool> = None;
+        let mut select_all = false;
+        let mut deselect_all = false;
+        let mut select_matching = false;
+        let mut install_media_tools = false;
+        let mut set_preset: Option<(DownloadId, YtDlpPreset)> = None;
+
         theme::card_frame().show(ui, |ui| {
             let badge_color = badge_color(package.badge);
             ui.horizontal(|ui| {
@@ -648,52 +747,53 @@ impl ObserverApp {
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(&package.name)
+                    RichText::new(theme::elide(&package.name, 44))
                         .font(theme::display(18.0))
                         .color(BONE_100),
                 );
                 theme::status_pill(ui, package.badge.label(), badge_color, badge_color);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if theme::small(ui, "REMOVE").clicked() {
-                        self.dispatch(UiCommand::RemovePackage(package.id));
+                        remove_package = true;
                     }
-                    let can_start = package
-                        .downloads
-                        .iter()
-                        .any(|d| d.state == DownloadState::Grabbed)
-                        && !missing_ytdlp;
+                    let can_start = selected_grabbed > 0 && !missing_ytdlp;
                     if theme::button(ui, "Start Download", ButtonKind::Primary, can_start).clicked()
                     {
-                        self.dispatch(UiCommand::StartPackage(package.id));
+                        start_package = true;
                     }
                 });
             });
 
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!(
-                    "{} file(s)  ·  {}  ·  {}",
-                    package.downloads.len(),
-                    format_bytes(package.total_bytes()),
-                    package.dest_dir.display()
-                ))
-                .font(theme::mono(9.0))
-                .color(BONE_500),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} file(s)  ·  {}",
+                        total_count,
+                        format_bytes(package.total_bytes())
+                    ))
+                    .font(theme::mono(9.0))
+                    .color(BONE_500),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if package.custom_dest_dir {
+                        dynamic_tag(ui, "CUSTOM FOLDER", BONE_300, INK_850, bone(50));
+                    } else if let Some(category) = &package.category_label {
+                        dynamic_tag(
+                            ui,
+                            &format!("AUTO · {}", category.to_ascii_uppercase()),
+                            SODIUM,
+                            INK_850,
+                            alpha(SODIUM, 90),
+                        );
+                    }
+                });
+            });
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
                 if theme::small(ui, "CHOOSE FOLDER").clicked() {
-                    if let Some(picked) = rfd::FileDialog::new()
-                        .set_directory(&package.dest_dir)
-                        .pick_folder()
-                    {
-                        self.dispatch(UiCommand::UpdatePackage {
-                            package_id: package.id,
-                            dest_dir: picked,
-                            auto_extract: package.auto_extract,
-                        });
-                    }
+                    choose_folder = true;
                 }
                 let mut auto_extract = package.auto_extract;
                 if ui
@@ -703,11 +803,7 @@ impl ObserverApp {
                     )
                     .changed()
                 {
-                    self.dispatch(UiCommand::UpdatePackage {
-                        package_id: package.id,
-                        dest_dir: package.dest_dir.clone(),
-                        auto_extract,
-                    });
+                    auto_extract_changed = Some(auto_extract);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -717,6 +813,89 @@ impl ObserverApp {
                     );
                 });
             });
+
+            if is_multi_file {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let summary_color = if selected_count == 0 { BLOOD } else { BONE_300 };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {} selected  ·  {} of {}",
+                            selected_count,
+                            total_count,
+                            format_bytes(selected_bytes),
+                            format_bytes(package.total_bytes())
+                        ))
+                        .font(theme::mono(8.5))
+                        .color(summary_color),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::small(ui, "DESELECT ALL").clicked() {
+                            deselect_all = true;
+                        }
+                        if theme::small(ui, "SELECT ALL").clicked() {
+                            select_all = true;
+                        }
+                    });
+                });
+            }
+
+            if filter_supported {
+                ui.add_space(4.0);
+                let filter_active = !filter_text.trim().is_empty();
+                ui.horizontal(|ui| {
+                    let has_filter_text = !filter_text.is_empty();
+                    let mut filter_menu_action: Option<TextMenuAction> = None;
+                    let response = ui.add(
+                        TextEdit::singleline(&mut filter_text)
+                            .desired_width(250.0)
+                            .font(theme::mono(9.0))
+                            .hint_text("Filter files..."),
+                    );
+                    response.context_menu(|ui| {
+                        single_line_context_menu(ui, has_filter_text, &mut filter_menu_action);
+                    });
+                    match filter_menu_action {
+                        Some(TextMenuAction::Paste) => {
+                            if let Some(clipboard_text) = read_clipboard_nonempty() {
+                                filter_text = normalize_single_line(&clipboard_text);
+                            }
+                        }
+                        Some(TextMenuAction::Clear) => filter_text.clear(),
+                        None => {}
+                    }
+                    if filter_active && theme::small(ui, "SELECT MATCHING").clicked() {
+                        select_matching = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if filter_active {
+                            let matches = package
+                                .downloads
+                                .iter()
+                                .filter(|download| download_matches_filter(download, &filter_text))
+                                .count();
+                            ui.label(
+                                RichText::new(format!("{matches} MATCHING"))
+                                    .font(theme::mono(8.0))
+                                    .color(BONE_500),
+                            );
+                        }
+                    });
+                });
+            }
+
+            let filter_changed = self
+                .grabber_filters
+                .get(&package.id)
+                .map(String::as_str)
+                != Some(filter_text.as_str());
+            if filter_changed {
+                if filter_text.is_empty() {
+                    self.grabber_filters.remove(&package.id);
+                } else {
+                    self.grabber_filters.insert(package.id, filter_text.clone());
+                }
+            }
 
             if missing_ytdlp {
                 ui.add_space(8.0);
@@ -729,7 +908,7 @@ impl ObserverApp {
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::small(ui, "INSTALL MEDIA TOOLS").clicked() {
-                                self.dispatch(UiCommand::InstallMediaTools);
+                                install_media_tools = true;
                             }
                         });
                     });
@@ -761,10 +940,7 @@ impl ObserverApp {
                             continue;
                         }
                         if theme::chip(ui, label, quality == preset).clicked() {
-                            self.dispatch(UiCommand::SetPreset {
-                                download_id: video_id,
-                                preset,
-                            });
+                            set_preset = Some((video_id, preset));
                         }
                     }
                 });
@@ -774,23 +950,187 @@ impl ObserverApp {
             theme::hairline(ui);
             ui.add_space(6.0);
 
-            if package.source == SourceKind::MegaFolder
+            let filter_active = !filter_text.trim().is_empty();
+            let visible: Vec<DownloadView> = package
+                .downloads
+                .iter()
+                .filter(|download| {
+                    !filter_active || download_matches_filter(download, &filter_text)
+                })
+                .cloned()
+                .collect();
+            let uses_tree = package.source == SourceKind::MegaFolder
                 || package
                     .downloads
                     .iter()
-                    .any(|d| d.filename.contains('/') || d.filename.contains('\\'))
-            {
+                    .any(|d| d.filename.contains('/') || d.filename.contains('\\'));
+            if visible.is_empty() {
+                ui.label(
+                    RichText::new(format!("No files match \"{}\"", filter_text.trim()))
+                        .font(theme::mono(9.0))
+                        .color(BONE_500),
+                );
+            } else if uses_tree {
                 let mut root = DirNode::default();
-                for download in &package.downloads {
+                for download in &visible {
                     root.insert(download);
                 }
                 root.render(self, ui, package.id, 0);
             } else {
-                for download in &package.downloads {
+                for download in &visible {
                     self.draw_grabber_file(ui, download, package.id, 0);
                 }
             }
         });
+
+        if remove_package {
+            self.dispatch(UiCommand::RemovePackage(package.id));
+        }
+        if start_package {
+            self.dispatch(UiCommand::StartPackage(package.id));
+        }
+        if choose_folder {
+            if let Some(picked) = rfd::FileDialog::new()
+                .set_directory(&package.dest_dir)
+                .pick_folder()
+            {
+                self.dispatch(UiCommand::UpdatePackage {
+                    package_id: package.id,
+                    dest_dir: picked,
+                    auto_extract: package.auto_extract,
+                });
+            }
+        }
+        if let Some(auto_extract) = auto_extract_changed {
+            self.dispatch(UiCommand::UpdatePackage {
+                package_id: package.id,
+                dest_dir: package.dest_dir.clone(),
+                auto_extract,
+            });
+        }
+        if select_all {
+            self.dispatch(UiCommand::SetDownloadsSelected {
+                download_ids: all_ids.clone(),
+                selected: true,
+            });
+        }
+        if deselect_all {
+            self.dispatch(UiCommand::SetDownloadsSelected {
+                download_ids: all_ids,
+                selected: false,
+            });
+        }
+        if select_matching {
+            let matching: Vec<DownloadId> = package
+                .downloads
+                .iter()
+                .filter(|download| download_matches_filter(download, &filter_text))
+                .map(|download| download.id)
+                .collect();
+            if !matching.is_empty() {
+                self.dispatch(UiCommand::SetDownloadsSelected {
+                    download_ids: matching,
+                    selected: true,
+                });
+            }
+        }
+        if let Some((download_id, preset)) = set_preset {
+            self.dispatch(UiCommand::SetPreset {
+                download_id,
+                preset,
+            });
+        }
+        if install_media_tools {
+            self.dispatch(UiCommand::InstallMediaTools);
+        }
+    }
+
+    fn draw_grabber_rename_row(&mut self, ui: &mut Ui, download: &DownloadView, depth: usize) {
+        let focus_pending = self.rename_focus == Some(download.id);
+        let mut clear_focus = false;
+        let mut save = false;
+        let mut cancel = false;
+        let mut menu_action: Option<TextMenuAction> = None;
+        let mut submitted: Option<String> = None;
+        if let Some((_, text)) = self.rename_download.as_mut() {
+            ui.horizontal(|ui| {
+                ui.add_space(depth as f32 * 14.0 + 6.0);
+                ui.label(RichText::new("FILE").font(theme::mono(7.5)).color(SODIUM));
+                let mut output = TextEdit::singleline(text)
+                    .desired_width(250.0)
+                    .font(theme::mono(10.0))
+                    .hint_text("New filename")
+                    .show(ui);
+                if focus_pending {
+                    output.response.request_focus();
+                    let len = text.chars().count();
+                    output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(len),
+                    )));
+                    output.state.store(ui.ctx(), output.response.id);
+                    clear_focus = true;
+                }
+                if output.response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    save = true;
+                }
+                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                let has_text = !text.is_empty();
+                output.response.context_menu(|ui| {
+                    single_line_context_menu(ui, has_text, &mut menu_action);
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::small(ui, "CANCEL").clicked() {
+                        cancel = true;
+                    }
+                    if theme::small(ui, "SAVE").clicked() {
+                        save = true;
+                    }
+                });
+            });
+            if save {
+                submitted = Some(text.clone());
+            }
+        }
+        if clear_focus {
+            self.rename_focus = None;
+        }
+        match menu_action {
+            Some(TextMenuAction::Paste) => {
+                if let Some(clipboard_text) = read_clipboard_nonempty() {
+                    if let Some((_, text)) = self.rename_download.as_mut() {
+                        *text = normalize_single_line(&clipboard_text);
+                    }
+                    self.rename_focus = self.rename_download.as_ref().map(|(id, _)| *id);
+                } else {
+                    self.notify_clipboard_empty();
+                }
+            }
+            Some(TextMenuAction::Clear) => {
+                if let Some((_, text)) = self.rename_download.as_mut() {
+                    text.clear();
+                }
+            }
+            None => {}
+        }
+        if cancel {
+            self.rename_download = None;
+            self.rename_focus = None;
+            return;
+        }
+        if let Some(new_name) = submitted {
+            if let Some((download_id, _)) = self.rename_download.take() {
+                self.rename_focus = None;
+                self.dispatch(UiCommand::RenameDownload {
+                    download_id,
+                    new_filename: new_name,
+                });
+            }
+        }
     }
 
     fn draw_grabber_file(
@@ -800,24 +1140,53 @@ impl ObserverApp {
         package_id: PackageId,
         depth: usize,
     ) {
+        let _ = package_id;
+        if self
+            .rename_download
+            .as_ref()
+            .is_some_and(|(id, _)| *id == download.id)
+        {
+            self.draw_grabber_rename_row(ui, download, depth);
+            return;
+        }
+        let selected = download.selected;
+        let name_color = if selected { BONE_100 } else { BONE_500 };
+        let detail_color = if selected { BONE_500 } else { BONE_700 };
+        let mut selection_toggle: Option<bool> = None;
+        let mut start_rename = false;
         ui.horizontal(|ui| {
             ui.add_space(depth as f32 * 14.0 + 6.0);
+            let mut checked = selected;
+            if ui.add(egui::Checkbox::new(&mut checked, "")).changed() {
+                selection_toggle = Some(checked);
+            }
             ui.label(RichText::new("FILE").font(theme::mono(7.5)).color(BONE_500));
-            ui.label(
-                RichText::new(&download.filename)
+            let display_name = theme::elide(&download.filename, 48);
+            let name_response = ui.label(
+                RichText::new(&display_name)
                     .font(theme::mono(10.0))
-                    .color(BONE_100),
+                    .color(name_color),
             );
+            if download.filename.chars().count() > 48 {
+                name_response.on_hover_text(&download.filename);
+            }
             if download.backend == BackendKind::YtDlp {
                 ui.label(
                     RichText::new(format!("[{}]", download.preset.as_str()))
                         .font(theme::mono(8.0))
-                        .color(SODIUM),
+                        .color(if selected { SODIUM } else { BONE_500 }),
                 );
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if download.state == DownloadState::Grabbed
+                    && theme::small(ui, "RENAME").clicked()
+                {
+                    start_rename = true;
+                }
+            });
         });
         ui.horizontal(|ui| {
-            ui.add_space(depth as f32 * 14.0 + 6.0);
+            ui.add_space(depth as f32 * 14.0 + 28.0);
             ui.label(
                 RichText::new(format!(
                     "{}  ·  {}",
@@ -828,7 +1197,7 @@ impl ObserverApp {
                     download.status_text()
                 ))
                 .font(theme::mono(8.5))
-                .color(BONE_500),
+                .color(detail_color),
             );
             let color = badge_color(download.badge);
             if !download.badge.label().is_empty() {
@@ -837,14 +1206,26 @@ impl ObserverApp {
                     78.0,
                     17.0,
                     download.badge.label(),
-                    color,
+                    if selected { color } else { BONE_500 },
                     INK_850,
-                    alpha(color, 90),
+                    alpha(color, if selected { 90 } else { 45 }),
                 );
             }
         });
-        let _ = package_id;
         ui.add_space(3.0);
+        if let Some(selected_value) = selection_toggle {
+            self.dispatch(UiCommand::SetDownloadSelected {
+                download_id: download.id,
+                selected: selected_value,
+            });
+        }
+        if start_rename {
+            self.rename_download = Some((
+                download.id,
+                leaf_display_name(&download.filename).to_string(),
+            ));
+            self.rename_focus = Some(download.id);
+        }
     }
 
     fn draw_downloads(&mut self, ui: &mut Ui) {
@@ -977,6 +1358,7 @@ impl ObserverApp {
     fn draw_download_row(&mut self, ui: &mut Ui, download: &DownloadView, package: &PackageView) {
         let selected = self.selected_download == Some(download.id);
         let state_color = state_color(download.state);
+        let mut clipboard_empty_notice = false;
         theme::inset_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 if selected {
@@ -1065,12 +1447,28 @@ impl ObserverApp {
                             .font(theme::mono(8.5))
                             .color(SODIUM),
                     );
-                    ui.add(
+                    let has_password = !input.is_empty();
+                    let mut pass_menu_action: Option<TextMenuAction> = None;
+                    let response = ui.add(
                         TextEdit::singleline(&mut input)
                             .password(true)
                             .desired_width(220.0)
                             .hint_text("Enter password (kept in memory only)"),
                     );
+                    response.context_menu(|ui| {
+                        single_line_context_menu(ui, has_password, &mut pass_menu_action);
+                    });
+                    match pass_menu_action {
+                        Some(TextMenuAction::Paste) => {
+                            if let Some(clipboard_text) = read_clipboard_nonempty() {
+                                input = normalize_pasted_password(&clipboard_text);
+                            } else {
+                                clipboard_empty_notice = true;
+                            }
+                        }
+                        Some(TextMenuAction::Clear) => input.clear(),
+                        None => {}
+                    }
                     let can_submit = !input.is_empty();
                     if theme::button(ui, "Unlock", ButtonKind::Primary, can_submit).clicked() {
                         submitted = Some(std::mem::take(&mut input));
@@ -1086,6 +1484,9 @@ impl ObserverApp {
                 }
             }
         });
+        if clipboard_empty_notice {
+            self.notify_clipboard_empty();
+        }
     }
 
     fn draw_completed(&mut self, ui: &mut Ui) {
@@ -1423,11 +1824,14 @@ impl ObserverApp {
         let mut remove_proxy: Option<usize> = None;
         let mut clear_proxies = false;
         let mut pick_dir = false;
+        let mut pick_category: Option<CategoryKind> = None;
+        let mut reset_categories = false;
         let mut open_config = false;
         let mut open_data = false;
         let mut register_browser_host = false;
         let mut unregister_browser_host = false;
         let mut refresh_browser_host = false;
+        let mut clipboard_empty_notice = false;
 
         egui::ScrollArea::vertical()
             .id_salt("settings-scroll")
@@ -1453,11 +1857,15 @@ impl ObserverApp {
                             if theme::small(ui, "CHOOSE").clicked() {
                                 pick_dir = true;
                             }
-                            ui.label(
-                                RichText::new(next.default_download_dir.display().to_string())
+                            let dir_text = next.default_download_dir.display().to_string();
+                            let label = ui.label(
+                                RichText::new(theme::elide(&dir_text, 42))
                                     .font(theme::mono(8.5))
                                     .color(BONE_100),
                             );
+                            if dir_text.chars().count() > 42 {
+                                label.on_hover_text(&dir_text);
+                            }
                         });
                     });
                     theme::hairline(ui);
@@ -1512,6 +1920,74 @@ impl ObserverApp {
                                 changed = true;
                             }
                         });
+                    });
+                });
+
+                ui.add_space(12.0);
+                settings_section(ui, "CATEGORY FOLDERS", |ui| {
+                    if ui
+                        .checkbox(
+                            &mut next.auto_sort_by_category,
+                            RichText::new(
+                                "Automatically sort downloads into category folders by file type",
+                            )
+                            .font(theme::ui_font(11.5)),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.add_space(2.0);
+                    theme::hairline(ui);
+                    ui.add_space(2.0);
+                    let previous_spacing = ui.spacing().item_spacing.y;
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for kind in CategoryKind::ALL {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(kind.label().to_ascii_uppercase())
+                                    .font(theme::mono(8.5))
+                                    .color(BONE_100),
+                            );
+                            let all_exts = kind.extensions().join(", ");
+                            let hint_label = ui.label(
+                                RichText::new(theme::elide(kind.extensions_hint(), 34))
+                                    .font(theme::mono(7.5))
+                                    .color(BONE_500),
+                            );
+                            hint_label.on_hover_text(&all_exts);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::small(ui, "CHOOSE").clicked() {
+                                    pick_category = Some(kind);
+                                }
+                                let path_text =
+                                    next.category_folders.path(kind).display().to_string();
+                                let path_label = ui.label(
+                                    RichText::new(theme::elide(&path_text, 34))
+                                        .font(theme::mono(8.0))
+                                        .color(BONE_300),
+                                );
+                                if path_text.chars().count() > 34 {
+                                    path_label.on_hover_text(&path_text);
+                                }
+                            });
+                        });
+                    }
+                    ui.spacing_mut().item_spacing.y = previous_spacing;
+                    ui.add_space(2.0);
+                    theme::hairline(ui);
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        if theme::small(ui, "RESET CATEGORY DEFAULTS").clicked() {
+                            reset_categories = true;
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Auto-sorting applies unless a package uses CHOOSE FOLDER.",
+                            )
+                            .font(theme::mono(8.0))
+                            .color(BONE_500),
+                        );
                     });
                 });
 
@@ -1625,11 +2101,27 @@ impl ObserverApp {
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.add(
+                        let has_proxy_text = !self.proxy_input.is_empty();
+                        let mut proxy_menu_action: Option<TextMenuAction> = None;
+                        let response = ui.add(
                             TextEdit::singleline(&mut self.proxy_input)
                                 .desired_width(300.0)
                                 .hint_text("http://user:pass@host:port or socks5://..."),
                         );
+                        response.context_menu(|ui| {
+                            single_line_context_menu(ui, has_proxy_text, &mut proxy_menu_action);
+                        });
+                        match proxy_menu_action {
+                            Some(TextMenuAction::Paste) => {
+                                if let Some(clipboard_text) = read_clipboard_nonempty() {
+                                    self.proxy_input = normalize_single_line(&clipboard_text);
+                                } else {
+                                    clipboard_empty_notice = true;
+                                }
+                            }
+                            Some(TextMenuAction::Clear) => self.proxy_input.clear(),
+                            None => {}
+                        }
                         if theme::button(
                             ui,
                             "Add Proxy",
@@ -1778,9 +2270,26 @@ impl ObserverApp {
                 .set_directory(&next.default_download_dir)
                 .pick_folder()
             {
-                next.default_download_dir = picked;
+                next.set_default_download_dir(picked);
                 changed = true;
             }
+        }
+        if let Some(kind) = pick_category {
+            let current_dir = next.category_folders.path(kind).to_path_buf();
+            if let Some(picked) = rfd::FileDialog::new()
+                .set_directory(&current_dir)
+                .pick_folder()
+            {
+                *next.category_folders.path_mut(kind) = picked;
+                changed = true;
+            }
+        }
+        if reset_categories {
+            next.category_folders.reset_to_base(&next.default_download_dir);
+            changed = true;
+        }
+        if clipboard_empty_notice {
+            self.notify_clipboard_empty();
         }
         if add_proxy {
             let raw = std::mem::take(&mut self.proxy_input);
@@ -2445,15 +2954,36 @@ impl DirNode {
 
     fn render(&self, app: &mut ObserverApp, ui: &mut Ui, package_id: PackageId, depth: usize) {
         for (name, child) in &self.dirs {
-            let header = RichText::new(format!("{}/  ({} file(s))", name, child.count_files()))
-                .font(theme::mono(9.5))
-                .color(SODIUM);
-            egui::CollapsingHeader::new(header)
-                .id_salt((package_id.0, depth, name))
-                .default_open(true)
-                .show(ui, |ui| {
+            let header_id = egui::Id::new(("grabber-dir", package_id.0, depth, name.as_str()));
+            let ids = child.all_ids();
+            let all_selected = child.all_selected();
+            let mut toggle: Option<(Vec<DownloadId>, bool)> = None;
+            let state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                header_id,
+                true,
+            );
+            state
+                .show_header(ui, |ui| {
+                    let mut checked = all_selected;
+                    if ui.add(egui::Checkbox::new(&mut checked, "")).changed() {
+                        toggle = Some((ids, checked));
+                    }
+                    ui.label(
+                        RichText::new(format!("{}/  ({} file(s))", name, child.count_files()))
+                            .font(theme::mono(9.5))
+                            .color(SODIUM),
+                    );
+                })
+                .body(|ui| {
                     child.render(app, ui, package_id, depth + 1);
                 });
+            if let Some((download_ids, selected)) = toggle {
+                app.dispatch(UiCommand::SetDownloadsSelected {
+                    download_ids,
+                    selected,
+                });
+            }
         }
         for file in &self.files {
             app.draw_grabber_file(ui, file, package_id, depth);
@@ -2463,4 +2993,155 @@ impl DirNode {
     fn count_files(&self) -> usize {
         self.files.len() + self.dirs.values().map(DirNode::count_files).sum::<usize>()
     }
+
+    fn all_ids(&self) -> Vec<DownloadId> {
+        let mut ids: Vec<DownloadId> = self.files.iter().map(|file| file.id).collect();
+        for child in self.dirs.values() {
+            ids.extend(child.all_ids());
+        }
+        ids
+    }
+
+    fn all_selected(&self) -> bool {
+        if self.files.is_empty() && self.dirs.is_empty() {
+            return false;
+        }
+        self.files.iter().all(|file| file.selected)
+            && self.dirs.values().all(DirNode::all_selected)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard context menus & small helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddLinksMenuAction {
+    Paste,
+    PasteAndStage,
+    Copy,
+    Clear,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextMenuAction {
+    Paste,
+    Clear,
+}
+
+fn style_context_menu(ui: &mut Ui) {
+    ui.set_min_width(148.0);
+    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+    ui.spacing_mut().button_padding = Vec2::new(10.0, 5.0);
+    let visuals = ui.visuals_mut();
+    visuals.widgets.inactive.bg_fill = INK_850;
+    visuals.widgets.inactive.weak_bg_fill = INK_850;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, bone(30));
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, BONE_100);
+    visuals.widgets.hovered.bg_fill = INK_700;
+    visuals.widgets.hovered.weak_bg_fill = INK_700;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, SODIUM);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, SODIUM);
+    visuals.widgets.active.bg_fill = SODIUM;
+    visuals.widgets.active.weak_bg_fill = SODIUM;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, SODIUM);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, INK_950);
+}
+
+fn menu_item(ui: &mut Ui, label: &str, enabled: bool) -> bool {
+    let text = RichText::new(label)
+        .font(theme::mono(9.5))
+        .color(if enabled { BONE_100 } else { BONE_700 });
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(text).min_size(Vec2::new(136.0, 24.0)),
+    )
+    .clicked()
+}
+
+fn add_links_context_menu(ui: &mut Ui, has_text: bool, action: &mut Option<AddLinksMenuAction>) {
+    style_context_menu(ui);
+    if menu_item(ui, "Paste", true) {
+        *action = Some(AddLinksMenuAction::Paste);
+    }
+    if menu_item(ui, "Paste & Stage", true) {
+        *action = Some(AddLinksMenuAction::PasteAndStage);
+    }
+    if menu_item(ui, "Copy", has_text) {
+        *action = Some(AddLinksMenuAction::Copy);
+    }
+    if menu_item(ui, "Clear", has_text) {
+        *action = Some(AddLinksMenuAction::Clear);
+    }
+}
+
+fn single_line_context_menu(ui: &mut Ui, has_text: bool, action: &mut Option<TextMenuAction>) {
+    style_context_menu(ui);
+    if menu_item(ui, "Paste", true) {
+        *action = Some(TextMenuAction::Paste);
+    }
+    if menu_item(ui, "Clear", has_text) {
+        *action = Some(TextMenuAction::Clear);
+    }
+}
+
+fn read_clipboard_nonempty() -> Option<String> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    let text = clipboard.get_text().ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn write_clipboard_text(text: &str) -> bool {
+    arboard::Clipboard::new()
+        .ok()
+        .is_some_and(|mut clipboard| clipboard.set_text(text.to_string()).is_ok())
+}
+
+fn append_clipboard_text(dest: &mut String, text: &str) {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_end_matches('\n');
+    if trimmed.trim().is_empty() {
+        return;
+    }
+    if !dest.is_empty() && !dest.ends_with('\n') {
+        dest.push('\n');
+    }
+    dest.push_str(trimmed);
+}
+
+fn normalize_single_line(text: &str) -> String {
+    text.replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
+}
+
+fn normalize_pasted_password(text: &str) -> String {
+    text.chars().filter(|ch| *ch != '\r' && *ch != '\n').collect()
+}
+
+fn leaf_display_name(filename: &str) -> &str {
+    filename
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(filename)
+}
+
+fn download_matches_filter(download: &DownloadView, filter: &str) -> bool {
+    let needle = filter.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    download.filename.to_lowercase().contains(&needle)
+}
+
+fn dynamic_tag(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, border: Color32) {
+    let width = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(text.to_owned(), theme::mono(8.5), fg)
+            .size()
+            .x
+    }) + 16.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
+    theme::paint_tag(ui.painter(), rect, text, fg, bg, border);
 }
