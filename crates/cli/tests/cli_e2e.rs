@@ -381,3 +381,78 @@ async fn test_cli_download_zip_and_extract_with_password_e2e() {
     assert!(final_status_text.contains("completed"));
     assert!(!final_status_text.contains("password_needed"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cli_extract_unencrypted_zip_without_auto_extract_e2e() {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    let bin = env!("CARGO_BIN_EXE_observerdl-cli");
+    let plaintext = b"observerdl manual extract without auto-extract flag";
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut cursor);
+        zw.start_file("readme.txt", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(plaintext).unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_bytes = cursor.into_inner();
+
+    let server = MockHttpServer::start(MockServerConfig {
+        body: zip_bytes,
+        support_ranges: true,
+        ..Default::default()
+    })
+    .await;
+
+    let data_dir = tempdir().unwrap();
+    let out_dir = tempdir().unwrap();
+    let data_arg = data_dir.path().to_str().unwrap();
+    let out_arg = out_dir.path().to_str().unwrap();
+
+    // Download WITHOUT --auto-extract so pkg.auto_extract == false.
+    let dl_out = Command::new(bin)
+        .args([
+            "--data-dir",
+            data_arg,
+            "download",
+            &server.url("/plain.zip"),
+            "--output-dir",
+            out_arg,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dl_out.status.success(),
+        "download failed: {}",
+        String::from_utf8_lossy(&dl_out.stderr)
+    );
+    assert!(out_dir.path().join("plain.zip").exists());
+    assert!(!out_dir.path().join("plain").join("readme.txt").exists());
+
+    // Explicit `extract 1` without `--password` must still extract cleanly.
+    let extract_out = Command::new(bin)
+        .args(["--data-dir", data_arg, "extract", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        extract_out.status.success(),
+        "extract failed: {}",
+        String::from_utf8_lossy(&extract_out.stderr)
+    );
+    let extract_stdout = String::from_utf8_lossy(&extract_out.stdout);
+    assert!(
+        extract_stdout.contains("Extracted 1 archive set(s)"),
+        "expected extraction summary, got:\n{extract_stdout}"
+    );
+
+    let extracted = std::fs::read(out_dir.path().join("plain").join("readme.txt")).unwrap();
+    assert_eq!(extracted, plaintext);
+    assert!(
+        out_dir.path().join("plain.zip").exists(),
+        "plain.zip should remain when --delete-archives is not passed"
+    );
+}

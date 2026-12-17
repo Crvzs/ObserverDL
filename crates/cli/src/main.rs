@@ -12,10 +12,14 @@ use observerdl_core::model::{
     BackendKind, DownloadId, DownloadState, NewDownload, NewPackage, PackageId,
 };
 use observerdl_core::paths::AppPaths;
-use observerdl_core::sanitize::sanitize_filename;
+use observerdl_core::sanitize::{resolve_safe_child_path, sanitize_filename};
 use observerdl_core::settings::Settings;
-use observerdl_engine::archive::{process_completed_package, PackageExtractOutcome};
-use observerdl_engine::backend::{TransferBackend, TransferContext, TransferEvent, TransferRequest};
+use observerdl_engine::archive::{
+    extract_package_force, process_completed_package, PackageExtractOutcome,
+};
+use observerdl_engine::backend::{
+    TransferBackend, TransferContext, TransferError, TransferEvent, TransferRequest,
+};
 use observerdl_engine::http::HttpSegmentedBackend;
 use observerdl_engine::mega::{link::MegaLink, MegaBackend};
 use observerdl_engine::netwatch::NetworkChangeWatcher;
@@ -190,7 +194,7 @@ async fn main() -> anyhow::Result<()> {
             let effective_delete_archives =
                 delete_archives || settings.delete_archives_after_extract;
 
-            let pkg_id = match MegaLink::parse(&url) {
+            let (pkg_id, run_status) = match MegaLink::parse(&url) {
                 Ok(MegaLink::Folder { .. }) => {
                     let net_watcher = NetworkChangeWatcher::start()?;
                     let backend = MegaBackend::new(proxy_pool, net_watcher);
@@ -213,12 +217,12 @@ async fn main() -> anyhow::Result<()> {
                         let dl_id = db.add_download(&NewDownload {
                             package_id: pkg_id,
                             url: entry.internal_url.clone(),
-                            filename: rel_display,
+                            filename: rel_display.clone(),
                             backend: BackendKind::Mega,
                             state: DownloadState::Queued,
                             total_bytes: Some(entry.size),
                         })?;
-                        planned.push((dl_id, entry));
+                        planned.push((dl_id, rel_display, entry));
                     }
 
                     println!(
@@ -227,29 +231,26 @@ async fn main() -> anyhow::Result<()> {
                         planned.len()
                     );
 
-                    for (dl_id, entry) in planned {
-                        let entry_dest_dir = match entry.relative_path.parent() {
-                            Some(parent) if !parent.as_os_str().is_empty() => dest_dir.join(parent),
-                            _ => dest_dir.clone(),
-                        };
+                    let cancel = CancellationToken::new();
+                    let sig_task = spawn_ctrl_c_listener(cancel.clone());
+                    let mut requests = Vec::with_capacity(planned.len());
+
+                    for (dl_id, rel_display, entry) in planned {
+                        let (entry_dest_dir, leaf_name) =
+                            resolve_resume_target(&dest_dir, &rel_display, true)?;
                         std::fs::create_dir_all(&entry_dest_dir).with_context(|| {
                             format!(
                                 "failed to create destination directory {}",
                                 entry_dest_dir.display()
                             )
                         })?;
-                        let leaf_name = entry
-                            .relative_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(ToString::to_string);
 
                         println!(
                             "Queued download #{dl_id} ({}) -> {}",
                             entry.relative_path.display(),
                             entry_dest_dir.display()
                         );
-                        let req = TransferRequest {
+                        requests.push(TransferRequest {
                             id: dl_id,
                             url: entry.internal_url,
                             dest_dir: entry_dest_dir,
@@ -257,11 +258,20 @@ async fn main() -> anyhow::Result<()> {
                             max_connections,
                             min_split_bytes: settings.min_split_bytes,
                             ephemeral_headers: None,
-                        };
-                        execute_transfer(Arc::clone(&db), &backend, req, speed_limit_bps).await?;
+                        });
                     }
 
-                    pkg_id
+                    let folder_status = run_transfer_batch(
+                        Arc::clone(&db),
+                        &backend,
+                        requests,
+                        speed_limit_bps,
+                        cancel,
+                    )
+                    .await?;
+
+                    sig_task.abort();
+                    (pkg_id, folder_status)
                 }
                 Ok(MegaLink::File { .. } | MegaLink::FolderChild { .. }) => {
                     let net_watcher = NetworkChangeWatcher::start()?;
@@ -291,9 +301,10 @@ async fn main() -> anyhow::Result<()> {
                         min_split_bytes: settings.min_split_bytes,
                         ephemeral_headers: None,
                     };
-                    execute_transfer(Arc::clone(&db), &backend, req, speed_limit_bps).await?;
+                    let status =
+                        execute_transfer(Arc::clone(&db), &backend, req, speed_limit_bps).await?;
 
-                    pkg_id
+                    (pkg_id, status)
                 }
                 Err(_) => {
                     let http_pool = settings.proxy_pool_apply_to_http.then_some(proxy_pool);
@@ -329,13 +340,14 @@ async fn main() -> anyhow::Result<()> {
                         min_split_bytes: settings.min_split_bytes,
                         ephemeral_headers: None,
                     };
-                    execute_transfer(Arc::clone(&db), &backend, req, speed_limit_bps).await?;
+                    let status =
+                        execute_transfer(Arc::clone(&db), &backend, req, speed_limit_bps).await?;
 
-                    pkg_id
+                    (pkg_id, status)
                 }
             };
 
-            if auto_extract {
+            if auto_extract && run_status == TransferRunStatus::Completed {
                 let outcome =
                     process_completed_package(&db, pkg_id, effective_delete_archives, None).await?;
                 print_extract_outcome(pkg_id, outcome);
@@ -373,43 +385,40 @@ async fn main() -> anyhow::Result<()> {
                     dl.package_id, dl.id
                 )
             })?;
-            std::fs::create_dir_all(&pkg.dest_dir).with_context(|| {
+            let (target_dest_dir, filename) =
+                resolve_resume_target(&pkg.dest_dir, &dl.filename, dl.total_bytes.is_some())?;
+            std::fs::create_dir_all(&target_dest_dir).with_context(|| {
                 format!(
                     "failed to create destination directory {}",
-                    pkg.dest_dir.display()
+                    target_dest_dir.display()
                 )
             })?;
 
             let proxy_pool = load_proxy_pool(&settings)?;
             let max_connections = resolve_connections(connections, &settings);
             let speed_limit_bps = resolve_speed_limit_bps(speed_limit_kbps, &settings);
-            let filename = if dl.total_bytes.is_some() {
-                Some(dl.filename.clone())
-            } else {
-                None
-            };
 
             println!("Resuming download #{} ({})...", dl.id, dl.filename);
             let req = TransferRequest {
                 id: dl.id,
                 url: dl.url,
-                dest_dir: pkg.dest_dir,
+                dest_dir: target_dest_dir,
                 filename,
                 max_connections,
                 min_split_bytes: settings.min_split_bytes,
                 ephemeral_headers: None,
             };
 
-            match dl.backend {
+            let run_status = match dl.backend {
                 BackendKind::HttpSegmented => {
                     let http_pool = settings.proxy_pool_apply_to_http.then_some(proxy_pool);
                     let backend = HttpSegmentedBackend::with_proxy_pool(http_pool);
-                    execute_transfer(Arc::clone(&db), &backend, req, speed_limit_bps).await?;
+                    execute_transfer(Arc::clone(&db), &backend, req, speed_limit_bps).await?
                 }
                 BackendKind::Mega => {
                     let net_watcher = NetworkChangeWatcher::start()?;
                     let backend = MegaBackend::new(proxy_pool, net_watcher);
-                    execute_transfer(Arc::clone(&db), &backend, req, speed_limit_bps).await?;
+                    execute_transfer(Arc::clone(&db), &backend, req, speed_limit_bps).await?
                 }
                 BackendKind::YtDlp | BackendKind::Torrent => {
                     bail!(
@@ -418,9 +427,9 @@ async fn main() -> anyhow::Result<()> {
                         dl.backend
                     );
                 }
-            }
+            };
 
-            if pkg.auto_extract {
+            if pkg.auto_extract && run_status == TransferRunStatus::Completed {
                 let outcome = process_completed_package(
                     &db,
                     pkg.id,
@@ -439,7 +448,7 @@ async fn main() -> anyhow::Result<()> {
             let pkg_id = PackageId(package_id);
             let effective_delete_archives =
                 delete_archives || settings.delete_archives_after_extract;
-            let outcome = process_completed_package(
+            let outcome = extract_package_force(
                 &db,
                 pkg_id,
                 effective_delete_archives,
@@ -546,23 +555,70 @@ fn print_extract_outcome(package_id: PackageId, outcome: PackageExtractOutcome) 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferRunStatus {
+    Completed,
+    Paused,
+}
+
+fn spawn_ctrl_c_listener(cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!("Ctrl+C received, pausing download cleanly...");
+            cancel.cancel();
+        }
+    })
+}
+
+async fn run_transfer_batch(
+    db: Arc<Database>,
+    backend: &dyn TransferBackend,
+    requests: Vec<TransferRequest>,
+    speed_limit_bps: Option<u64>,
+    cancel: CancellationToken,
+) -> anyhow::Result<TransferRunStatus> {
+    for req in requests {
+        if cancel.is_cancelled() {
+            return Ok(TransferRunStatus::Paused);
+        }
+        let status = execute_transfer_with_cancel(
+            Arc::clone(&db),
+            backend,
+            req,
+            speed_limit_bps,
+            cancel.clone(),
+        )
+        .await?;
+        if status == TransferRunStatus::Paused {
+            return Ok(TransferRunStatus::Paused);
+        }
+    }
+    Ok(TransferRunStatus::Completed)
+}
+
 async fn execute_transfer(
     db: Arc<Database>,
     backend: &dyn TransferBackend,
     req: TransferRequest,
     speed_limit_bps: Option<u64>,
-) -> anyhow::Result<()> {
-    let limiter = SpeedLimiter::new(speed_limit_bps);
+) -> anyhow::Result<TransferRunStatus> {
     let cancel = CancellationToken::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sig_task = spawn_ctrl_c_listener(cancel.clone());
+    let status =
+        execute_transfer_with_cancel(db, backend, req, speed_limit_bps, cancel).await;
+    sig_task.abort();
+    status
+}
 
-    let cancel_on_sig = cancel.clone();
-    let sig_task = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("Ctrl+C received, pausing download cleanly...");
-            cancel_on_sig.cancel();
-        }
-    });
+async fn execute_transfer_with_cancel(
+    db: Arc<Database>,
+    backend: &dyn TransferBackend,
+    req: TransferRequest,
+    speed_limit_bps: Option<u64>,
+    cancel: CancellationToken,
+) -> anyhow::Result<TransferRunStatus> {
+    let limiter = SpeedLimiter::new(speed_limit_bps);
+    let (tx, mut rx) = mpsc::unbounded_channel();
 
     let event_task = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
@@ -614,13 +670,56 @@ async fn execute_transfer(
         }
     });
 
-    let ctx = TransferContext::new(db, limiter, cancel, tx);
+    let ctx = TransferContext::new(db, limiter, cancel.clone(), tx);
     let result = backend.run(req, ctx).await;
-    sig_task.abort();
     let _ = event_task.await;
 
-    result?;
-    Ok(())
+    match result {
+        Ok(_) => {
+            if cancel.is_cancelled() {
+                Ok(TransferRunStatus::Paused)
+            } else {
+                Ok(TransferRunStatus::Completed)
+            }
+        }
+        Err(TransferError::Cancelled | TransferError::QuotaExceeded) => {
+            Ok(TransferRunStatus::Paused)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Resolves `(dest_dir, leaf_filename)` from a package's root directory and persisted `dl.filename`.
+///
+/// When `dl_filename` contains relative parent segments (e.g. a nested Mega folder entry),
+/// validates and sanitizes every path component via [`resolve_safe_child_path`] so traversal
+/// cannot escape `pkg_dest_dir`, returning `(pkg_dest_dir/<parents>, Some(<leaf>))`.
+fn resolve_resume_target(
+    pkg_dest_dir: &Path,
+    dl_filename: &str,
+    has_known_size: bool,
+) -> anyhow::Result<(PathBuf, Option<String>)> {
+    if dl_filename.is_empty() {
+        return Ok((pkg_dest_dir.to_path_buf(), None));
+    }
+
+    let safe_full = resolve_safe_child_path(pkg_dest_dir, dl_filename)?;
+    let target_dir = safe_full
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| pkg_dest_dir.to_path_buf());
+    let leaf = safe_full
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(ToString::to_string);
+
+    if target_dir != pkg_dest_dir {
+        Ok((target_dir, leaf))
+    } else if has_known_size {
+        Ok((pkg_dest_dir.to_path_buf(), leaf))
+    } else {
+        Ok((pkg_dest_dir.to_path_buf(), None))
+    }
 }
 
 fn print_status(db: &Database) -> anyhow::Result<()> {
@@ -723,5 +822,129 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_resolve_resume_target_nested_flat_and_traversal() {
+        let base = Path::new(r"C:\downloads\pkg");
+
+        let (dir, leaf) = resolve_resume_target(base, "sample.bin", true).unwrap();
+        assert_eq!(dir, base);
+        assert_eq!(leaf.as_deref(), Some("sample.bin"));
+
+        let (dir, leaf) = resolve_resume_target(base, "sample.bin", false).unwrap();
+        assert_eq!(dir, base);
+        assert_eq!(leaf, None);
+
+        let (dir, leaf) = resolve_resume_target(base, "season1/ep01/video.mkv", false).unwrap();
+        assert_eq!(dir, base.join("season1").join("ep01"));
+        assert_eq!(leaf.as_deref(), Some("video.mkv"));
+
+        let (dir, leaf) = resolve_resume_target(base, r"season1\ep01\video.mkv", true).unwrap();
+        assert_eq!(dir, base.join("season1").join("ep01"));
+        assert_eq!(leaf.as_deref(), Some("video.mkv"));
+
+        let (dir, leaf) = resolve_resume_target(base, "CON/NUL.txt", true).unwrap();
+        assert_eq!(dir, base.join("_CON"));
+        assert_eq!(leaf.as_deref(), Some("_NUL.txt"));
+
+        assert!(resolve_resume_target(base, "../escape.bin", true).is_err());
+        assert!(resolve_resume_target(base, "sub/../../escape.bin", true).is_err());
+        assert!(resolve_resume_target(base, "/abs/path.bin", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_run_transfer_batch_stops_subsequent_files_on_pause() {
+        use observerdl_engine::testserver::{MockHttpServer, MockServerConfig};
+
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        let server = MockHttpServer::start(MockServerConfig {
+            body: payload,
+            support_ranges: true,
+            per_chunk_delay_ms: 25,
+            ..Default::default()
+        })
+        .await;
+
+        let tmp = tempdir().unwrap();
+        let sub_dir = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let db = Arc::new(Database::open(&tmp.path().join("state.db")).unwrap());
+        let pkg_id = db
+            .create_package(&NewPackage {
+                name: "folder".into(),
+                dest_dir: tmp.path().to_path_buf(),
+                auto_extract: true,
+            })
+            .unwrap();
+        let dl1 = db
+            .add_download(&NewDownload {
+                package_id: pkg_id,
+                url: server.url("/a.bin"),
+                filename: "sub/a.bin".into(),
+                backend: BackendKind::HttpSegmented,
+                state: DownloadState::Queued,
+                total_bytes: None,
+            })
+            .unwrap();
+        let dl2 = db
+            .add_download(&NewDownload {
+                package_id: pkg_id,
+                url: server.url("/b.bin"),
+                filename: "sub/b.bin".into(),
+                backend: BackendKind::HttpSegmented,
+                state: DownloadState::Queued,
+                total_bytes: None,
+            })
+            .unwrap();
+
+        let backend = HttpSegmentedBackend::new();
+        let cancel = CancellationToken::new();
+        let cancel_soon = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_soon.cancel();
+        });
+
+        let requests = vec![
+            TransferRequest {
+                id: dl1,
+                url: server.url("/a.bin"),
+                dest_dir: sub_dir.clone(),
+                filename: Some("a.bin".into()),
+                max_connections: 2,
+                min_split_bytes: 1_048_576,
+                ephemeral_headers: None,
+            },
+            TransferRequest {
+                id: dl2,
+                url: server.url("/b.bin"),
+                dest_dir: sub_dir,
+                filename: Some("b.bin".into()),
+                max_connections: 2,
+                min_split_bytes: 1_048_576,
+                ephemeral_headers: None,
+            },
+        ];
+
+        let status = run_transfer_batch(Arc::clone(&db), &backend, requests, None, cancel)
+            .await
+            .unwrap();
+        assert_eq!(status, TransferRunStatus::Paused);
+        assert_eq!(
+            db.get_download(dl1).unwrap().unwrap().state,
+            DownloadState::Paused
+        );
+        assert_eq!(
+            db.get_download(dl2).unwrap().unwrap().state,
+            DownloadState::Queued
+        );
     }
 }

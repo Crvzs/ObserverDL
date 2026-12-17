@@ -95,12 +95,33 @@ pub async fn process_completed_package(
     delete_archives: bool,
     password: Option<&str>,
 ) -> Result<PackageExtractOutcome, TransferError> {
+    process_completed_package_inner(db, package_id, delete_archives, password, false).await
+}
+
+/// Inspects a package's downloads and extracts any complete archive sets regardless of the
+/// package's `auto_extract` flag (used by explicit user-triggered extraction).
+pub async fn extract_package_force(
+    db: &Database,
+    package_id: PackageId,
+    delete_archives: bool,
+    password: Option<&str>,
+) -> Result<PackageExtractOutcome, TransferError> {
+    process_completed_package_inner(db, package_id, delete_archives, password, true).await
+}
+
+async fn process_completed_package_inner(
+    db: &Database,
+    package_id: PackageId,
+    delete_archives: bool,
+    password: Option<&str>,
+    ignore_auto_extract_flag: bool,
+) -> Result<PackageExtractOutcome, TransferError> {
     let pkg = db
         .get_package(package_id)
         .map_err(|e| TransferError::Io(format!("failed to load package {package_id}: {e}")))?
         .ok_or_else(|| TransferError::Io(format!("package {package_id} not found")))?;
 
-    if password.is_none() && !pkg.auto_extract {
+    if !ignore_auto_extract_flag && password.is_none() && !pkg.auto_extract {
         return Ok(PackageExtractOutcome::SkippedNotEnabled);
     }
 
