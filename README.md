@@ -34,6 +34,14 @@ ObserverDL combines a multi-connection HTTP/2 download engine, native Mega file 
 - **Browser session cookies** and **archive passwords** stay strictly in memory, are wiped immediately after use, and are never persisted to SQLite, settings, or logs.
 - **Strict path safety** — filenames and archive entries are sanitized against path traversal and Windows reserved device names.
 
+## Download (Windows 10/11 x64)
+
+Download the latest release from [GitHub Releases](https://github.com/Crvzs/ObserverDL/releases/latest):
+
+- **Installer (`ObserverDL-*-win64-setup.exe`)** — per-user install under `%LOCALAPPDATA%\ObserverDL` (no administrator rights / UAC prompt required; registers the browser native-messaging host automatically).
+- **Portable (`ObserverDL-*-win64-portable.zip`)** — extract anywhere and run `observerdl.exe` (includes `portable.flag` so config and database stay alongside the executable).
+- **Checksums (`SHA256SUMS.txt`)** — SHA-256 hashes for both downloads.
+
 ## Building from Source (Windows 10/11 x64)
 
 Requirements:
