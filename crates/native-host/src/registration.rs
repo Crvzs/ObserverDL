@@ -12,6 +12,15 @@ use observerdl_core::branding;
 /// Deterministic Chromium extension ID derived from `extension/chromium/manifest.json`'s `"key"`.
 pub const CHROMIUM_EXTENSION_ID: &str = "hkmpepnonfpmdgmflficndmognnfpkcp";
 
+/// Chrome Web Store Chromium extension ID assigned after the first upload.
+///
+/// Chrome Web Store rejects uploaded packages that contain a `"key"` field in
+/// `manifest.json` and instead assigns a fresh 32-character extension ID. Paste
+/// that ID here (and in `installer/observerdl.iss`'s `ChromiumStoreExtensionId`)
+/// so the native host manifest allows both the unpacked Developer Mode build
+/// and the store-installed build. `None` until the store item exists.
+pub const CHROMIUM_STORE_EXTENSION_ID: Option<&str> = None;
+
 /// Default registry root under `HKCU`.
 pub const DEFAULT_REGISTRY_ROOT: &str = "Software";
 
@@ -191,18 +200,55 @@ pub fn default_native_host_exe_path() -> PathBuf {
         .join("observerdl-native-host.exe")
 }
 
-/// Generates the Chromium native-messaging host manifest JSON.
-pub fn chromium_host_manifest_json(host_exe: &Path, extension_id: &str) -> String {
+fn chromium_extension_ids(store_id: Option<&str>) -> Vec<&str> {
+    let mut ids = vec![CHROMIUM_EXTENSION_ID];
+    if let Some(raw) = store_id {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !ids.iter().any(|id| id.eq_ignore_ascii_case(trimmed)) {
+            ids.push(trimmed);
+        }
+    }
+    ids
+}
+
+/// Chromium extension IDs allowed to talk to the native host: always the
+/// unpacked Developer Mode ID, plus [`CHROMIUM_STORE_EXTENSION_ID`] once set.
+pub fn chromium_allowed_extension_ids() -> Vec<&'static str> {
+    chromium_extension_ids(CHROMIUM_STORE_EXTENSION_ID)
+}
+
+/// Generates the Chromium native-messaging host manifest JSON for one or more
+/// extension IDs, trimming blanks and dropping duplicates while preserving order.
+pub fn build_chromium_manifest(host_exe: &Path, extension_ids: &[&str]) -> String {
+    let mut origins: Vec<String> = Vec::new();
+    for raw in extension_ids {
+        let id = raw.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        let origin = format!("chrome-extension://{id}/");
+        if !origins
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&origin))
+        {
+            origins.push(origin);
+        }
+    }
     let value = serde_json::json!({
         "name": branding::NATIVE_HOST_NAME,
         "description": format!("{} browser bridge native messaging host", branding::APP_NAME),
         "path": host_exe.to_string_lossy(),
         "type": "stdio",
-        "allowed_origins": [format!("chrome-extension://{extension_id}/")],
+        "allowed_origins": origins,
     });
     let mut text = serde_json::to_string_pretty(&value).unwrap_or_default();
     text.push('\n');
     text
+}
+
+/// Generates the Chromium native-messaging host manifest JSON for one extension ID.
+pub fn chromium_host_manifest_json(host_exe: &Path, extension_id: &str) -> String {
+    build_chromium_manifest(host_exe, &[extension_id])
 }
 
 /// Generates the Firefox native-messaging host manifest JSON.
@@ -250,7 +296,7 @@ fn write_manifest_files(options: &RegistrationOptions) -> anyhow::Result<(PathBu
     })?;
     let chromium_path = options.manifest_path(ManifestKind::Chromium);
     let firefox_path = options.manifest_path(ManifestKind::Firefox);
-    let chromium_json = chromium_host_manifest_json(&options.host_exe, CHROMIUM_EXTENSION_ID);
+    let chromium_json = build_chromium_manifest(&options.host_exe, &chromium_allowed_extension_ids());
     let firefox_json = firefox_host_manifest_json(&options.host_exe, branding::FIREFOX_EXTENSION_ID);
     std::fs::write(&chromium_path, chromium_json)
         .with_context(|| format!("failed to write {}", chromium_path.display()))?;
@@ -563,7 +609,79 @@ mod tests {
             value["allowed_origins"][0],
             format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/")
         );
+        assert_eq!(value["allowed_origins"].as_array().unwrap().len(), 1);
         assert!(value.get("allowed_extensions").is_none());
+    }
+
+    #[test]
+    fn build_chromium_manifest_supports_single_and_multiple_ids_without_duplicates() {
+        let exe = Path::new(r"C:\Apps\ObserverDL\observerdl-native-host.exe");
+        let store_id = "abcdefghijklmnopabcdefghijklmnop";
+
+        let single: serde_json::Value =
+            serde_json::from_str(&chromium_host_manifest_json(exe, CHROMIUM_EXTENSION_ID)).unwrap();
+        assert_eq!(
+            single["allowed_origins"],
+            serde_json::json!([format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/")])
+        );
+
+        let multi: serde_json::Value = serde_json::from_str(&build_chromium_manifest(
+            exe,
+            &[CHROMIUM_EXTENSION_ID, store_id, CHROMIUM_EXTENSION_ID],
+        ))
+        .unwrap();
+        assert_eq!(
+            multi["allowed_origins"],
+            serde_json::json!([
+                format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/"),
+                format!("chrome-extension://{store_id}/")
+            ])
+        );
+
+        // Case-insensitive duplicates, surrounding whitespace, and blanks are normalized.
+        let normalized: serde_json::Value = serde_json::from_str(&build_chromium_manifest(
+            exe,
+            &[
+                "",
+                "  ",
+                CHROMIUM_EXTENSION_ID,
+                &format!("  {}  ", store_id.to_ascii_uppercase()),
+                store_id,
+            ],
+        ))
+        .unwrap();
+        assert_eq!(
+            normalized["allowed_origins"],
+            serde_json::json!([
+                format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/"),
+                format!("chrome-extension://{store_id}/")
+            ])
+        );
+        assert_eq!(normalized["name"], branding::NATIVE_HOST_NAME);
+        assert_eq!(normalized["type"], "stdio");
+    }
+
+    #[test]
+    fn allowed_extension_ids_always_include_developer_id_and_optional_store_id() {
+        assert_eq!(chromium_extension_ids(None), vec![CHROMIUM_EXTENSION_ID]);
+        assert_eq!(
+            chromium_extension_ids(Some("   ")),
+            vec![CHROMIUM_EXTENSION_ID]
+        );
+        let store_id = "abcdefghijklmnopabcdefghijklmnop";
+        assert_eq!(
+            chromium_extension_ids(Some(store_id)),
+            vec![CHROMIUM_EXTENSION_ID, store_id]
+        );
+        assert_eq!(
+            chromium_extension_ids(Some(CHROMIUM_EXTENSION_ID)),
+            vec![CHROMIUM_EXTENSION_ID]
+        );
+        let allowed = chromium_allowed_extension_ids();
+        assert!(allowed.contains(&CHROMIUM_EXTENSION_ID));
+        if let Some(store) = CHROMIUM_STORE_EXTENSION_ID {
+            assert!(allowed.contains(&store));
+        }
     }
 
     #[test]

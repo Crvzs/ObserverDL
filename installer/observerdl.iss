@@ -53,6 +53,7 @@ DisableWelcomePage=no
 LicenseFile=..\LICENSE
 OutputDir={#OutputDir}
 OutputBaseFilename=ObserverDL-{#MyAppVersion}-win64-setup
+SetupIconFile=..\crates\app\assets\observerdl.ico
 UninstallDisplayIcon={app}\observerdl.exe
 
 Compression=lzma2/max
@@ -99,6 +100,10 @@ Type: filesandordirs; Name: "{app}\licenses"
 const
   NativeHostName = 'xyz.crvzs.observerdl';
   ChromiumExtensionId = 'hkmpepnonfpmdgmflficndmognnfpkcp';
+  // Chrome Web Store extension ID assigned on the first dashboard upload.
+  // Paste the 32-character ID here to authorize the store build alongside the
+  // unpacked Developer Mode ID (keep empty until the store item exists).
+  ChromiumStoreExtensionId = '';
   FirefoxExtensionId = 'observerdl@crvzs.xyz';
   ChromeKey = 'Software\Google\Chrome\NativeMessagingHosts\xyz.crvzs.observerdl';
   EdgeKey = 'Software\Microsoft\Edge\NativeMessagingHosts\xyz.crvzs.observerdl';
@@ -121,6 +126,13 @@ begin
     else
       Result := Result + C;
   end;
+end;
+
+function AllowedOrigins(): string;
+begin
+  Result := '"chrome-extension://' + ChromiumExtensionId + '/"';
+  if ChromiumStoreExtensionId <> '' then
+    Result := Result + ', "chrome-extension://' + ChromiumStoreExtensionId + '/"';
 end;
 
 function ManifestDir(): string;
@@ -149,7 +161,7 @@ begin
     '  "description": "ObserverDL browser bridge native messaging host",' + #13#10 +
     '  "path": "' + EscapeJson(HostExe) + '",' + #13#10 +
     '  "type": "stdio",' + #13#10 +
-    '  "allowed_origins": ["chrome-extension://' + ChromiumExtensionId + '/"]' + #13#10 +
+    '  "allowed_origins": [' + AllowedOrigins() + ']' + #13#10 +
     '}';
   SaveStringToFile(ChromiumPath, ChromiumJson, False);
 

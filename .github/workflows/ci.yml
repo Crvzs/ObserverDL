@@ -39,6 +39,17 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          function Get-PngDimensions([string]$Path) {
+            $bytes = [System.IO.File]::ReadAllBytes($Path)
+            if ($bytes.Length -lt 24) { throw "$Path is too small to be a PNG" }
+            $signature = @(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+            for ($i = 0; $i -lt 8; $i++) {
+              if ($bytes[$i] -ne $signature[$i]) { throw "$Path is not a PNG" }
+            }
+            $width = ([uint32]$bytes[16] -shl 24) -bor ([uint32]$bytes[17] -shl 16) -bor ([uint32]$bytes[18] -shl 8) -bor [uint32]$bytes[19]
+            $height = ([uint32]$bytes[20] -shl 24) -bor ([uint32]$bytes[21] -shl 16) -bor ([uint32]$bytes[22] -shl 8) -bor [uint32]$bytes[23]
+            return @([int]$width, [int]$height)
+          }
           foreach ($browser in @("chromium", "firefox")) {
             $root = Join-Path "extension" $browser
             $manifestPath = Join-Path $root "manifest.json"
@@ -59,26 +70,69 @@ jobs:
             if (-not (Test-Path (Join-Path $root $bg))) { throw "$manifestPath missing background script $bg" }
             $popup = $manifest.action.default_popup
             if (-not (Test-Path (Join-Path $root $popup))) { throw "$manifestPath missing popup $popup" }
-            foreach ($prop in $manifest.icons.PSObject.Properties) {
-              $icon = Join-Path $root $prop.Value
-              if (-not (Test-Path $icon)) { throw "$manifestPath missing icon $($prop.Value)" }
+
+            $contentScripts = @($manifest.content_scripts)
+            if ($contentScripts.Count -lt 1) { throw "$manifestPath missing content_scripts" }
+            $foundContent = $false
+            foreach ($entry in $contentScripts) {
+              $entryMatches = @($entry.matches)
+              if ($entryMatches -notcontains "http://*/*" -or $entryMatches -notcontains "https://*/*") {
+                throw "$manifestPath content_scripts must match http://*/* and https://*/*"
+              }
+              if ($entry.run_at -ne "document_idle") { throw "$manifestPath content_scripts run_at must be document_idle" }
+              if ($entry.all_frames -ne $true) { throw "$manifestPath content_scripts all_frames must be true" }
+              foreach ($js in @($entry.js)) {
+                if (-not (Test-Path (Join-Path $root $js))) { throw "$manifestPath missing content script $js" }
+                if ($js -eq "content.js") { $foundContent = $true }
+              }
+            }
+            if (-not $foundContent) { throw "$manifestPath content_scripts missing content.js" }
+
+            $foundIcon32 = $false
+            foreach ($war in @($manifest.web_accessible_resources)) {
+              $resources = @($war.resources)
+              $warMatches = @($war.matches)
+              if ($resources -contains "icons/icon32.png") {
+                if ($warMatches -notcontains "http://*/*" -or $warMatches -notcontains "https://*/*") {
+                  throw "$manifestPath web_accessible_resources must match http://*/* and https://*/*"
+                }
+                if (-not (Test-Path (Join-Path $root "icons/icon32.png"))) {
+                  throw "$manifestPath missing web-accessible icons/icon32.png"
+                }
+                $foundIcon32 = $true
+              }
+            }
+            if (-not $foundIcon32) { throw "$manifestPath web_accessible_resources missing icons/icon32.png" }
+
+            foreach ($map in @($manifest.icons, $manifest.action.default_icon)) {
+              foreach ($prop in $map.PSObject.Properties) {
+                $icon = Join-Path $root $prop.Value
+                if (-not (Test-Path $icon)) { throw "$manifestPath missing icon $($prop.Value)" }
+                $expected = [int]$prop.Name
+                $dims = Get-PngDimensions $icon
+                if ($dims[0] -ne $expected -or $dims[1] -ne $expected) {
+                  throw "$icon is $($dims[0])x$($dims[1]), expected ${expected}x${expected}"
+                }
+              }
             }
           }
           Write-Host "Extension manifests validated."
 
-      - name: Validate release script syntax
+      - name: Validate PowerShell script syntax
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $tokens = $null
-          $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path "scripts/build-release.ps1").Path,
-            [ref]$tokens,
-            [ref]$errors
-          )
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Host $_.Message }
-            throw "scripts/build-release.ps1 has $($errors.Count) parse error(s)"
+          foreach ($scriptPath in @("scripts/build-release.ps1", "scripts/package-extension.ps1")) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $scriptPath).Path,
+              [ref]$tokens,
+              [ref]$errors
+            )
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Host $_.Message }
+              throw "$scriptPath has $($errors.Count) parse error(s)"
+            }
+            Write-Host "$scriptPath parsed cleanly."
           }
-          Write-Host "scripts/build-release.ps1 parsed cleanly."
