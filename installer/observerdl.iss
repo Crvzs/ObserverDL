@@ -169,13 +169,13 @@ procedure RemoveHostManifests();
 var
   ManifestDirPath: string;
 begin
-  RegDeleteKeyValue(HKCU, ChromeKey, '');
+  RegDeleteValue(HKCU, ChromeKey, '');
   RegDeleteKeyIfEmpty(HKCU, ChromeKey);
-  RegDeleteKeyValue(HKCU, EdgeKey, '');
+  RegDeleteValue(HKCU, EdgeKey, '');
   RegDeleteKeyIfEmpty(HKCU, EdgeKey);
-  RegDeleteKeyValue(HKCU, BraveKey, '');
+  RegDeleteValue(HKCU, BraveKey, '');
   RegDeleteKeyIfEmpty(HKCU, BraveKey);
-  RegDeleteKeyValue(HKCU, FirefoxKey, '');
+  RegDeleteValue(HKCU, FirefoxKey, '');
   RegDeleteKeyIfEmpty(HKCU, FirefoxKey);
 
   ManifestDirPath := ManifestDir();
