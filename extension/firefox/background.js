@@ -266,9 +266,46 @@ function isManifestResponse(url, contentType) {
 
 function isSegmentResponse(url, contentType) {
   const ext = extensionFromValue(url);
-  if (ext === "ts" || ext === "m4s") return true;
+  if (ext === "ts" || ext === "m4s" || ext === "cmfv" || ext === "cmfa" || ext === "m4f") {
+    return true;
+  }
   const ct = normalizeContentType(contentType);
-  return ct === "video/mp2t" || ct === "video/iso.segment";
+  if (ct === "video/mp2t" || ct === "video/iso.segment") return true;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    // YouTube serves split video-only and audio-only DASH chunks on googlevideo.com;
+    // ignore those so YouTube pages route cleanly through Grabber (yt-dlp + ffmpeg).
+    if (
+      (host === "googlevideo.com" || host.endsWith(".googlevideo.com")) &&
+      parsed.pathname.includes("/videoplayback")
+    ) {
+      return true;
+    }
+    if (
+      parsed.searchParams.has("sq") ||
+      (parsed.searchParams.has("bytestart") && parsed.searchParams.has("byteend"))
+    ) {
+      return true;
+    }
+  } catch (_err) {
+    // ignore malformed URLs
+  }
+  return false;
+}
+
+function parseContentRangeTotal(header) {
+  if (typeof header !== "string" || !header) return null;
+  const match = header.match(/bytes\s+\d+\s*-\s*\d+\s*\/\s*(\d+)/i);
+  if (!match) return null;
+  const total = Number(match[1]);
+  return Number.isFinite(total) && total >= 0 ? total : null;
+}
+
+function stripUrlHash(raw) {
+  if (typeof raw !== "string") return "";
+  const idx = raw.indexOf("#");
+  return idx >= 0 ? raw.slice(0, idx) : raw;
 }
 
 function isMediaContentType(contentType) {
@@ -460,9 +497,15 @@ async function handleMediaResponse(details) {
   const isManifest = isManifestResponse(url, contentType);
   if (!isManifest && !isMediaContentType(contentType) && !hasMediaExtension(url)) return;
 
+  // HTML5 <video> elements typically probe with HTTP 206 Range requests whose
+  // Content-Length is only the chunk (e.g. 64 KB). Prefer the total size from
+  // Content-Range so real videos are never dropped and show accurate sizes.
+  const rangeTotal = parseContentRangeTotal(
+    headerValue(details.responseHeaders, "content-range"),
+  );
   const lengthRaw = headerValue(details.responseHeaders, "content-length");
-  let sizeBytes = null;
-  if (lengthRaw) {
+  let sizeBytes = rangeTotal;
+  if (sizeBytes === null && lengthRaw) {
     const parsed = Number(lengthRaw.trim());
     if (Number.isFinite(parsed) && parsed >= 0) sizeBytes = parsed;
   }
@@ -1026,8 +1069,11 @@ if (api.contextMenus && api.contextMenus.onClicked) {
   });
 }
 
+const lastTabBaseUrl = new Map();
+
 if (api.tabs && api.tabs.onRemoved) {
   api.tabs.onRemoved.addListener((tabId) => {
+    lastTabBaseUrl.delete(tabId);
     (async () => {
       try {
         await clearTabMedia(tabId);
@@ -1039,11 +1085,25 @@ if (api.tabs && api.tabs.onRemoved) {
 }
 
 if (api.tabs && api.tabs.onUpdated) {
-  api.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (!changeInfo || typeof changeInfo !== "object") return;
-    const navigated =
-      changeInfo.status === "loading" || typeof changeInfo.url === "string";
-    if (!navigated) return;
+    const nextUrl =
+      typeof changeInfo.url === "string"
+        ? changeInfo.url
+        : tab && typeof tab.url === "string"
+          ? tab.url
+          : "";
+    if (typeof changeInfo.url === "string") {
+      const nextBase = stripUrlHash(changeInfo.url);
+      const prevBase = lastTabBaseUrl.get(tabId);
+      lastTabBaseUrl.set(tabId, nextBase);
+      // Ignore pure #hash changes on the same document so active media stays listed.
+      if (prevBase !== undefined && prevBase === nextBase) return;
+    } else if (changeInfo.status === "loading") {
+      if (nextUrl) lastTabBaseUrl.set(tabId, stripUrlHash(nextUrl));
+    } else {
+      return;
+    }
     (async () => {
       try {
         await clearTabMedia(tabId);
