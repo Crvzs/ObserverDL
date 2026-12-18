@@ -11,6 +11,18 @@ const POST_TRACK_TTL_MS = 15_000;
 const MAX_URLS_PER_SELECTION = 256;
 const URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
 
+// Passive media sniffer limits.
+const MAX_MEDIA_CANDIDATES_PER_TAB = 20;
+const MAX_DOM_CANDIDATES = 20;
+const MIN_MEDIA_BYTES = 100 * 1024;
+const MEDIA_RESPONSE_TYPES = ["media", "xmlhttprequest", "other"];
+const MEDIA_EXTENSIONS = ["mp4", "webm", "mkv", "mov", "m4v", "m3u8", "mp3", "m4a", "flac"];
+const VIDEO_DIRECT_EXTENSIONS = new Set(["mp4", "webm", "mov", "m4v", "mkv"]);
+const AUDIO_DIRECT_EXTENSIONS = new Set(["mp3", "m4a", "flac"]);
+const MEDIA_KEY_PREFIX = "observerdl.media.";
+const BYPASS_KEY = "observerdl.bypass";
+const RECENT_POST_KEY = "observerdl.recentPost";
+
 const hasBrowserNamespace =
   typeof browser !== "undefined" &&
   browser &&
@@ -18,13 +30,76 @@ const hasBrowserNamespace =
   typeof browser.runtime.sendNativeMessage === "function";
 const api = hasBrowserNamespace ? browser : chrome;
 
-// Short-lived one-time bypass entries: url -> expiry epoch milliseconds.
-// Memory only: never persisted to storage.
-const bypassUntil = new Map();
+// ---------------------------------------------------------------------------
+// Ephemeral session state (chrome.storage.session with in-memory fallback)
+// ---------------------------------------------------------------------------
+// Service workers can be suspended at any time, so short-lived bridge state
+// (one-time bypass tokens, recent POST markers, sniffed media candidates) lives
+// in browser session storage. If storage.session is unavailable (older Firefox),
+// a memory-only Map fallback is used.
 
-// Short-lived POST URL tracker: url -> expiry epoch milliseconds so POST-initiated
-// downloads are left untouched in the browser (ADR-004).
-const recentPostUntil = new Map();
+const memorySession = new Map();
+let sessionStorageBroken = false;
+let sessionLocked = false;
+const sessionWaiters = [];
+
+const canUseSessionStorage = !!(
+  api.storage &&
+  api.storage.session &&
+  typeof api.storage.session.get === "function" &&
+  typeof api.storage.session.set === "function"
+);
+
+async function withSessionLock(task) {
+  while (sessionLocked) {
+    await new Promise((resolve) => sessionWaiters.push(resolve));
+  }
+  sessionLocked = true;
+  try {
+    return await task();
+  } finally {
+    sessionLocked = false;
+    const next = sessionWaiters.shift();
+    if (next) next();
+  }
+}
+
+async function sessionRead(key) {
+  if (canUseSessionStorage && !sessionStorageBroken) {
+    try {
+      const result = await callApi(api.storage.session, "get", key);
+      if (result && Object.prototype.hasOwnProperty.call(result, key)) {
+        return result[key];
+      }
+      return undefined;
+    } catch (_err) {
+      sessionStorageBroken = true;
+    }
+  }
+  return memorySession.get(key);
+}
+
+async function sessionWrite(key, value) {
+  memorySession.set(key, value);
+  if (canUseSessionStorage && !sessionStorageBroken) {
+    try {
+      await callApi(api.storage.session, "set", { [key]: value });
+    } catch (_err) {
+      sessionStorageBroken = true;
+    }
+  }
+}
+
+async function sessionDelete(key) {
+  memorySession.delete(key);
+  if (canUseSessionStorage && !sessionStorageBroken) {
+    try {
+      await callApi(api.storage.session, "remove", key);
+    } catch (_err) {
+      sessionStorageBroken = true;
+    }
+  }
+}
 
 function callApi(target, method, ...args) {
   const fn = target[method].bind(target);
@@ -59,6 +134,10 @@ function sendNative(message) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// URL / filename / media helpers
+// ---------------------------------------------------------------------------
+
 function isHttpUrl(raw) {
   if (typeof raw !== "string" || raw.length === 0) return false;
   try {
@@ -69,25 +148,438 @@ function isHttpUrl(raw) {
   }
 }
 
+function sanitizeFilename(raw) {
+  if (typeof raw !== "string") return "";
+  let name = raw
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[<>:"/\\|?*]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[. ]+$/g, "");
+  if (!name || name === "." || name === "..") return "";
+  if (name.length > 160) {
+    const dot = name.lastIndexOf(".");
+    if (dot > 0 && name.length - dot <= 12) {
+      name = name.slice(0, 160 - (name.length - dot)) + name.slice(dot);
+    } else {
+      name = name.slice(0, 160);
+    }
+  }
+  return name.trim().replace(/[. ]+$/g, "");
+}
+
 function suggestedFilename(raw) {
   if (typeof raw !== "string") return "";
   const leaf = raw.split(/[\\/]/).pop() || "";
-  const cleaned = leaf.replace(/[\u0000-\u001f\u007f]/g, "").trim();
-  if (!cleaned || cleaned.length > 240) return "";
-  return cleaned;
+  return sanitizeFilename(leaf);
 }
 
-function takeBypass(url) {
-  const expiry = bypassUntil.get(url);
-  if (expiry === undefined) return false;
-  bypassUntil.delete(url);
-  // Drop expired entries while we are here.
-  const now = Date.now();
-  for (const [key, until] of bypassUntil) {
-    if (until <= now) bypassUntil.delete(key);
-  }
-  return now <= expiry;
+function extensionFromValue(raw) {
+  if (typeof raw !== "string") return "";
+  const lower = raw.split(/[?#]/)[0].toLowerCase();
+  const match = lower.match(/\.([a-z0-9]{2,5})$/);
+  return match ? match[1] : "";
 }
+
+function extensionFromMime(mimeType) {
+  const ct = normalizeContentType(mimeType);
+  switch (ct) {
+    case "video/mp4":
+      return "mp4";
+    case "video/webm":
+      return "webm";
+    case "video/quicktime":
+      return "mov";
+    case "video/x-matroska":
+      return "mkv";
+    case "video/x-m4v":
+      return "m4v";
+    case "audio/mpeg":
+    case "audio/mp3":
+      return "mp3";
+    case "audio/mp4":
+    case "audio/x-m4a":
+    case "audio/m4a":
+      return "m4a";
+    case "audio/flac":
+    case "audio/x-flac":
+      return "flac";
+    case "application/vnd.apple.mpegurl":
+    case "application/x-mpegurl":
+      return "m3u8";
+    default:
+      return "";
+  }
+}
+
+function mimeFromExtension(ext) {
+  switch ((ext || "").toLowerCase()) {
+    case "mp4":
+    case "m4v":
+      return "video/mp4";
+    case "webm":
+      return "video/webm";
+    case "mkv":
+      return "video/x-matroska";
+    case "mov":
+      return "video/quicktime";
+    case "m3u8":
+      return "application/vnd.apple.mpegurl";
+    case "mp3":
+      return "audio/mpeg";
+    case "m4a":
+      return "audio/mp4";
+    case "flac":
+      return "audio/flac";
+    default:
+      return "";
+  }
+}
+
+function normalizeContentType(raw) {
+  return (typeof raw === "string" ? raw : "").split(";")[0].trim().toLowerCase();
+}
+
+function filenameFromUrl(rawUrl, mimeType) {
+  if (!isHttpUrl(rawUrl)) return "";
+  try {
+    const parsed = new URL(rawUrl);
+    const leaf = decodeURIComponent(parsed.pathname.split("/").pop() || "");
+    const cleaned = sanitizeFilename(leaf);
+    if (!cleaned) return "";
+    if (extensionFromValue(cleaned)) return cleaned;
+    const ext = extensionFromMime(mimeType) || "mp4";
+    return sanitizeFilename(`${cleaned}.${ext}`);
+  } catch (_err) {
+    return "";
+  }
+}
+
+function isManifestResponse(url, contentType) {
+  const ct = normalizeContentType(contentType);
+  return (
+    ct === "application/vnd.apple.mpegurl" ||
+    ct === "application/x-mpegurl" ||
+    extensionFromValue(url) === "m3u8"
+  );
+}
+
+function isSegmentResponse(url, contentType) {
+  const ext = extensionFromValue(url);
+  if (ext === "ts" || ext === "m4s") return true;
+  const ct = normalizeContentType(contentType);
+  return ct === "video/mp2t" || ct === "video/iso.segment";
+}
+
+function isMediaContentType(contentType) {
+  const ct = normalizeContentType(contentType);
+  return (
+    ct.startsWith("video/") ||
+    ct.startsWith("audio/") ||
+    ct === "application/vnd.apple.mpegurl" ||
+    ct === "application/x-mpegurl"
+  );
+}
+
+function hasMediaExtension(url) {
+  return MEDIA_EXTENSIONS.includes(extensionFromValue(url));
+}
+
+function headerValue(headers, name) {
+  if (!Array.isArray(headers)) return "";
+  const target = name.toLowerCase();
+  for (const header of headers) {
+    if (!header || typeof header.name !== "string") continue;
+    if (header.name.toLowerCase() === target && typeof header.value === "string") {
+      return header.value;
+    }
+  }
+  return "";
+}
+
+function mediaPriority(item) {
+  if (item.isPageFallback) return 3;
+  const ext =
+    (typeof item.extension === "string" && item.extension) ||
+    extensionFromValue(item.url) ||
+    extensionFromMime(item.mimeType);
+  if (item.isStreamManifest || ext === "m3u8") return 2;
+  if (VIDEO_DIRECT_EXTENSIONS.has(ext)) return 0;
+  const ct = normalizeContentType(item.mimeType);
+  if (ct.startsWith("video/")) return 0;
+  if (AUDIO_DIRECT_EXTENSIONS.has(ext) || ct.startsWith("audio/")) return 1;
+  return 1;
+}
+
+function compareMediaItems(left, right) {
+  const priorityDiff = mediaPriority(left) - mediaPriority(right);
+  if (priorityDiff !== 0) return priorityDiff;
+  const leftSize = Number.isFinite(left.sizeBytes) && left.sizeBytes >= 0 ? left.sizeBytes : -1;
+  const rightSize = Number.isFinite(right.sizeBytes) && right.sizeBytes >= 0 ? right.sizeBytes : -1;
+  if (leftSize !== rightSize) return rightSize - leftSize;
+  return (right.detectedAt || 0) - (left.detectedAt || 0);
+}
+
+// ---------------------------------------------------------------------------
+// Passive media sniffer (read-only webRequest.onResponseStarted)
+// ---------------------------------------------------------------------------
+
+function mediaStorageKey(tabId) {
+  return `${MEDIA_KEY_PREFIX}${tabId}`;
+}
+
+function normalizeStoredItem(raw) {
+  if (!raw || typeof raw !== "object" || !isHttpUrl(raw.url)) return null;
+  const url = raw.url;
+  const mimeType = typeof raw.mimeType === "string" ? raw.mimeType : "";
+  const ext =
+    typeof raw.extension === "string" && raw.extension
+      ? raw.extension.toLowerCase()
+      : extensionFromValue(url) || extensionFromMime(mimeType);
+  const size = Number(raw.sizeBytes);
+  const width = Number(raw.width);
+  const height = Number(raw.height);
+  return {
+    url,
+    filename: sanitizeFilename(raw.filename) || filenameFromUrl(url, mimeType),
+    mimeType: mimeType || mimeFromExtension(ext),
+    extension: ext,
+    sizeBytes: Number.isFinite(size) && size >= 0 ? size : null,
+    isStreamManifest: raw.isStreamManifest === true || isManifestResponse(url, mimeType),
+    isPageFallback: raw.isPageFallback === true,
+    source: raw.source === "network" ? "network" : "page",
+    width: Number.isFinite(width) && width > 0 ? Math.round(width) : 0,
+    height: Number.isFinite(height) && height > 0 ? Math.round(height) : 0,
+    detectedAt: Number.isFinite(Number(raw.detectedAt)) ? Number(raw.detectedAt) : 0,
+  };
+}
+
+function normalizeDomItem(raw) {
+  if (!raw || typeof raw !== "object" || !isHttpUrl(raw.url)) return null;
+  const url = raw.url;
+  const mimeRaw = typeof raw.mimeType === "string" ? raw.mimeType.trim().slice(0, 120) : "";
+  const contentType = normalizeContentType(mimeRaw);
+  const ext = extensionFromMime(contentType) || extensionFromValue(url);
+  const width = Number(raw.width);
+  const height = Number(raw.height);
+  return {
+    url,
+    filename: sanitizeFilename(raw.filename) || filenameFromUrl(url, mimeRaw),
+    mimeType: contentType || mimeFromExtension(ext),
+    extension: ext,
+    sizeBytes: null,
+    isStreamManifest:
+      raw.isStreamManifest === true || isManifestResponse(url, contentType),
+    isPageFallback: raw.isPageFallback === true,
+    source: "page",
+    width: Number.isFinite(width) && width > 0 ? Math.round(width) : 0,
+    height: Number.isFinite(height) && height > 0 ? Math.round(height) : 0,
+    detectedAt: Number.isFinite(Number(raw.detectedAt)) ? Number(raw.detectedAt) : Date.now(),
+  };
+}
+
+function mergeMediaLists(storedItems, domItems) {
+  const byUrl = new Map();
+  for (const raw of storedItems) {
+    const item = normalizeStoredItem(raw);
+    if (item) byUrl.set(item.url, item);
+  }
+  for (const raw of domItems) {
+    const item = normalizeDomItem(raw);
+    if (!item) continue;
+    const existing = byUrl.get(item.url);
+    if (!existing) {
+      byUrl.set(item.url, item);
+      continue;
+    }
+    byUrl.set(item.url, {
+      ...existing,
+      ...item,
+      mimeType: existing.mimeType || item.mimeType,
+      extension: existing.extension || item.extension,
+      sizeBytes:
+        existing.sizeBytes !== null && existing.sizeBytes !== undefined
+          ? existing.sizeBytes
+          : item.sizeBytes,
+      isStreamManifest: existing.isStreamManifest || item.isStreamManifest,
+      width: item.width || existing.width || 0,
+      height: item.height || existing.height || 0,
+      filename: item.filename || existing.filename || "",
+      source: existing.source,
+      detectedAt: Math.max(existing.detectedAt || 0, item.detectedAt || 0),
+    });
+  }
+  return [...byUrl.values()].sort(compareMediaItems);
+}
+
+async function readTabMedia(tabId) {
+  const stored = await sessionRead(mediaStorageKey(tabId));
+  if (!Array.isArray(stored)) return [];
+  return stored.filter((item) => item && typeof item.url === "string");
+}
+
+async function addMediaCandidate(tabId, candidate) {
+  await withSessionLock(async () => {
+    const key = mediaStorageKey(tabId);
+    const existing = await sessionRead(key);
+    const items = Array.isArray(existing)
+      ? existing.filter(
+          (item) => item && typeof item.url === "string" && item.url !== candidate.url,
+        )
+      : [];
+    items.push(candidate);
+    items.sort(compareMediaItems);
+    await sessionWrite(key, items.slice(0, MAX_MEDIA_CANDIDATES_PER_TAB));
+  });
+}
+
+async function clearTabMedia(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  await withSessionLock(async () => {
+    await sessionDelete(mediaStorageKey(tabId));
+  });
+}
+
+async function handleMediaResponse(details) {
+  if (!details || typeof details.url !== "string") return;
+  const tabId = details.tabId;
+  if (typeof tabId !== "number" || tabId < 0) return;
+  const url = details.url;
+  if (!isHttpUrl(url)) return;
+  if (
+    typeof details.statusCode === "number" &&
+    (details.statusCode < 200 || details.statusCode >= 300)
+  ) {
+    return;
+  }
+
+  const contentType = normalizeContentType(
+    headerValue(details.responseHeaders, "content-type"),
+  );
+  if (isSegmentResponse(url, contentType)) return;
+  const isManifest = isManifestResponse(url, contentType);
+  if (!isManifest && !isMediaContentType(contentType) && !hasMediaExtension(url)) return;
+
+  const lengthRaw = headerValue(details.responseHeaders, "content-length");
+  let sizeBytes = null;
+  if (lengthRaw) {
+    const parsed = Number(lengthRaw.trim());
+    if (Number.isFinite(parsed) && parsed >= 0) sizeBytes = parsed;
+  }
+  if (!isManifest && sizeBytes !== null && sizeBytes < MIN_MEDIA_BYTES) return;
+
+  const ext = extensionFromValue(url) || extensionFromMime(contentType);
+  const candidate = {
+    url,
+    filename: filenameFromUrl(url, contentType),
+    mimeType: contentType || mimeFromExtension(ext),
+    extension: ext,
+    sizeBytes,
+    isStreamManifest: isManifest,
+    isPageFallback: false,
+    source: "network",
+    width: 0,
+    height: 0,
+    detectedAt: Date.now(),
+  };
+  await addMediaCandidate(tabId, candidate);
+}
+
+// ---------------------------------------------------------------------------
+// Short-lived expiry maps (bypass tokens + POST tracker)
+// ---------------------------------------------------------------------------
+
+async function readExpiryMap(key) {
+  const raw = await sessionRead(key);
+  const now = Date.now();
+  const map = {};
+  let changed = false;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [entryKey, value] of Object.entries(raw)) {
+      const expiry = Number(value);
+      if (Number.isFinite(expiry) && expiry > now) {
+        map[entryKey] = expiry;
+      } else {
+        changed = true;
+      }
+    }
+  } else if (raw !== undefined) {
+    changed = true;
+  }
+  return { map, changed };
+}
+
+async function rememberBypass(url, ttlMs) {
+  if (!isHttpUrl(url)) return;
+  await withSessionLock(async () => {
+    const { map } = await readExpiryMap(BYPASS_KEY);
+    map[url] = Date.now() + ttlMs;
+    await sessionWrite(BYPASS_KEY, map);
+  });
+}
+
+async function takeBypass(url) {
+  if (!isHttpUrl(url)) return false;
+  return withSessionLock(async () => {
+    const { map, changed } = await readExpiryMap(BYPASS_KEY);
+    if (!Object.prototype.hasOwnProperty.call(map, url)) {
+      if (changed) await sessionWrite(BYPASS_KEY, map);
+      return false;
+    }
+    delete map[url];
+    await sessionWrite(BYPASS_KEY, map);
+    return true;
+  });
+}
+
+async function forgetBypass(url) {
+  await withSessionLock(async () => {
+    const { map, changed } = await readExpiryMap(BYPASS_KEY);
+    if (Object.prototype.hasOwnProperty.call(map, url)) {
+      delete map[url];
+      await sessionWrite(BYPASS_KEY, map);
+    } else if (changed) {
+      await sessionWrite(BYPASS_KEY, map);
+    }
+  });
+}
+
+async function recordRecentPost(url) {
+  if (!isHttpUrl(url)) return;
+  await withSessionLock(async () => {
+    const { map } = await readExpiryMap(RECENT_POST_KEY);
+    map[url] = Date.now() + POST_TRACK_TTL_MS;
+    const entries = Object.entries(map);
+    if (entries.length > 128) {
+      entries.sort((left, right) => left[1] - right[1]);
+      const trimmed = {};
+      for (const [key, value] of entries.slice(entries.length - 128)) {
+        trimmed[key] = value;
+      }
+      await sessionWrite(RECENT_POST_KEY, trimmed);
+    } else {
+      await sessionWrite(RECENT_POST_KEY, map);
+    }
+  });
+}
+
+async function isRecentPost(url) {
+  if (!isHttpUrl(url)) return false;
+  return withSessionLock(async () => {
+    const { map, changed } = await readExpiryMap(RECENT_POST_KEY);
+    if (!Object.prototype.hasOwnProperty.call(map, url)) {
+      if (changed) await sessionWrite(RECENT_POST_KEY, map);
+      return false;
+    }
+    delete map[url];
+    await sessionWrite(RECENT_POST_KEY, map);
+    return true;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
 
 async function isCatchEnabled() {
   try {
@@ -98,23 +590,18 @@ async function isCatchEnabled() {
   }
 }
 
-function recordRecentPost(url) {
-  if (!isHttpUrl(url)) return;
-  const now = Date.now();
-  recentPostUntil.set(url, now + POST_TRACK_TTL_MS);
-  if (recentPostUntil.size > 128) {
-    for (const [key, until] of recentPostUntil) {
-      if (until <= now) recentPostUntil.delete(key);
-    }
+async function isOverlayEnabled() {
+  try {
+    const result = await callApi(api.storage.local, "get", { videoOverlayEnabled: true });
+    return !result || result.videoOverlayEnabled !== false;
+  } catch (_err) {
+    return true;
   }
 }
 
-function isRecentPost(url) {
-  const expiry = recentPostUntil.get(url);
-  if (expiry === undefined) return false;
-  recentPostUntil.delete(url);
-  return Date.now() <= expiry;
-}
+// ---------------------------------------------------------------------------
+// Browser download catching
+// ---------------------------------------------------------------------------
 
 async function handleCreated(item) {
   if (!item || typeof item.url !== "string") return;
@@ -123,15 +610,18 @@ async function handleCreated(item) {
   if (!isHttpUrl(url)) return;
   if (item.byExtensionId) return;
   if (typeof item.method === "string" && item.method.toUpperCase() !== "GET") return;
-  if (isRecentPost(url) || (typeof item.finalUrl === "string" && isRecentPost(item.finalUrl))) {
+  if (
+    (await isRecentPost(url)) ||
+    (typeof item.finalUrl === "string" && (await isRecentPost(item.finalUrl)))
+  ) {
     return;
   }
 
   // Consume a one-time bypass token issued after a 401/403/login-page catch.
-  if (takeBypass(url)) return;
+  if (await takeBypass(url)) return;
 
   if (!(await isCatchEnabled())) return;
-  if (takeBypass(url)) return;
+  if (await takeBypass(url)) return;
 
   let cookies = [];
   try {
@@ -142,6 +632,7 @@ async function handleCreated(item) {
   const cookieHeader = Array.isArray(cookies)
     ? cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ")
     : "";
+  cookies = [];
 
   const referer =
     typeof item.referrer === "string" && isHttpUrl(item.referrer) ? item.referrer : "";
@@ -183,7 +674,7 @@ async function handleCreated(item) {
       Number.isFinite(Number(response.ttl_secs)) && Number(response.ttl_secs) > 0
         ? Number(response.ttl_secs)
         : DEFAULT_BYPASS_TTL_SECS;
-    bypassUntil.set(targetUrl, Date.now() + ttlSecs * 1000);
+    await rememberBypass(targetUrl, ttlSecs * 1000);
     // Avoid creating a duplicate download if the original browser item is still active
     // or already completed for the same URL.
     let originalStillHandling = false;
@@ -205,7 +696,7 @@ async function handleCreated(item) {
           conflictAction: "uniquify",
         });
       } catch (_err) {
-        bypassUntil.delete(targetUrl);
+        await forgetBypass(targetUrl);
       }
     }
     return;
@@ -213,6 +704,10 @@ async function handleCreated(item) {
 
   // rejected: leave the original browser download undisturbed.
 }
+
+// ---------------------------------------------------------------------------
+// Context menu link grabber
+// ---------------------------------------------------------------------------
 
 function extractSelectionUrls(selectionText) {
   if (typeof selectionText !== "string") return [];
@@ -265,23 +760,212 @@ async function ensureContextMenu() {
   }
 }
 
+async function ensureDefaultSettings() {
+  try {
+    const stored = await callApi(api.storage.local, "get", [
+      "catchEnabled",
+      "videoOverlayEnabled",
+    ]);
+    const updates = {};
+    if (!stored || stored.catchEnabled === undefined) updates.catchEnabled = true;
+    if (!stored || stored.videoOverlayEnabled === undefined) {
+      updates.videoOverlayEnabled = true;
+    }
+    if (Object.keys(updates).length > 0) {
+      await callApi(api.storage.local, "set", updates);
+    }
+  } catch (_err) {
+    // Defaults are applied at read time anyway.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Hover video overlay messaging (content.js <-> background)
+// ---------------------------------------------------------------------------
+
+async function handleGetTabMedia(message, sender) {
+  const videoOverlayEnabled = await isOverlayEnabled();
+  const tabId =
+    sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
+  if (tabId < 0) {
+    return { type: "tab_media", items: [], videoOverlayEnabled };
+  }
+  const stored = await readTabMedia(tabId);
+  const domItems = [];
+  if (message && Array.isArray(message.domItems)) {
+    for (const raw of message.domItems.slice(0, MAX_DOM_CANDIDATES)) {
+      const normalized = normalizeDomItem(raw);
+      if (normalized) domItems.push(normalized);
+    }
+  }
+  const merged = mergeMediaLists(stored, domItems).slice(0, MAX_MEDIA_CANDIDATES_PER_TAB);
+  return { type: "tab_media", items: merged, videoOverlayEnabled };
+}
+
+function interpretGrabResponse(response) {
+  if (!response || typeof response.type !== "string") {
+    return { status: "error", message: "ObserverDL did not accept the link." };
+  }
+  if (response.type === "accepted") {
+    return { status: "sent" };
+  }
+  if (response.type === "rejected") {
+    return {
+      status: "rejected",
+      message: typeof response.reason === "string" ? response.reason : "",
+    };
+  }
+  return { status: "error", message: "ObserverDL did not accept the link." };
+}
+
+async function handleDownloadMediaItem(message) {
+  if (!message || typeof message !== "object") {
+    return { status: "error", message: "Invalid media request." };
+  }
+  const pageUrl = isHttpUrl(message.pageUrl) ? message.pageUrl : "";
+  const rawUrl = typeof message.url === "string" ? message.url : "";
+  const filename = sanitizeFilename(message.filename || "");
+  const isStreamManifest =
+    message.isStreamManifest === true || isManifestResponse(rawUrl, "");
+  const isPageFallback = message.isPageFallback === true;
+
+  // Playlist manifests (.m3u8) and page-level fallbacks (e.g. blob: players)
+  // route to ObserverDL's Grabber, which uses yt-dlp for them.
+  if (isStreamManifest || isPageFallback) {
+    const target = isPageFallback ? (isHttpUrl(rawUrl) ? rawUrl : pageUrl) : rawUrl;
+    if (!isHttpUrl(target)) {
+      return { status: "rejected", message: "No downloadable page URL found." };
+    }
+    const grabMessage = { type: "grab_links", urls: [target] };
+    if (pageUrl) grabMessage.page_url = pageUrl;
+    let response;
+    try {
+      response = await sendNative(grabMessage);
+    } catch (_err) {
+      return { status: "unavailable" };
+    }
+    return interpretGrabResponse(response);
+  }
+
+  if (!isHttpUrl(rawUrl)) {
+    return { status: "rejected", message: "Unsupported media URL." };
+  }
+
+  // Read ephemeral session cookies for this URL only. They stay strictly in
+  // memory for this single native-messaging request and are never logged or stored.
+  let cookies = [];
+  try {
+    cookies = await callApi(api.cookies, "getAll", { url: rawUrl });
+  } catch (_err) {
+    cookies = [];
+  }
+  const cookieHeader = Array.isArray(cookies)
+    ? cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ")
+    : "";
+  cookies = [];
+
+  const userAgent =
+    typeof navigator !== "undefined" && typeof navigator.userAgent === "string"
+      ? navigator.userAgent
+      : "";
+  const request = { type: "catch_download", url: rawUrl };
+  if (filename) request.filename = filename;
+  if (pageUrl) request.referer = pageUrl;
+  if (userAgent) request.user_agent = userAgent;
+  if (cookieHeader) request.cookie = cookieHeader;
+
+  let response;
+  try {
+    response = await sendNative(request);
+  } catch (_err) {
+    return { status: "unavailable" };
+  }
+
+  if (response && response.type === "accepted") {
+    return { status: "sent" };
+  }
+
+  if (response && response.type === "bypass_required") {
+    const targetUrl = isHttpUrl(response.url) ? response.url : rawUrl;
+    const ttlSecs =
+      Number.isFinite(Number(response.ttl_secs)) && Number(response.ttl_secs) > 0
+        ? Number(response.ttl_secs)
+        : DEFAULT_BYPASS_TTL_SECS;
+    await rememberBypass(targetUrl, ttlSecs * 1000);
+    try {
+      const options = { url: targetUrl, conflictAction: "uniquify" };
+      if (filename) options.filename = filename;
+      await callApi(api.downloads, "download", options);
+      return { status: "browser" };
+    } catch (_err) {
+      await forgetBypass(targetUrl);
+      return { status: "error", message: "Browser download could not start." };
+    }
+  }
+
+  if (response && response.type === "rejected") {
+    return {
+      status: "rejected",
+      message: typeof response.reason === "string" ? response.reason : "",
+    };
+  }
+
+  return { status: "error", message: "ObserverDL did not accept the media file." };
+}
+
+// ---------------------------------------------------------------------------
+// Event listeners
+// ---------------------------------------------------------------------------
+
+if (api.runtime.onMessage) {
+  api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!message || typeof message.type !== "string") return undefined;
+    if (message.type === "get_tab_media") {
+      (async () => {
+        try {
+          sendResponse(await handleGetTabMedia(message, sender));
+        } catch (_err) {
+          sendResponse({ type: "tab_media", items: [], videoOverlayEnabled: true });
+        }
+      })();
+      return true;
+    }
+    if (message.type === "download_media_item") {
+      (async () => {
+        try {
+          sendResponse(await handleDownloadMediaItem(message, sender));
+        } catch (_err) {
+          sendResponse({ status: "error", message: "Unexpected error while sending." });
+        }
+      })();
+      return true;
+    }
+    return undefined;
+  });
+}
+
 if (api.runtime.onInstalled) {
   api.runtime.onInstalled.addListener(() => {
-    callApi(api.storage.local, "get", { catchEnabled: true })
-      .then((result) => {
-        if (!result || result.catchEnabled === undefined) {
-          return callApi(api.storage.local, "set", { catchEnabled: true });
-        }
-        return undefined;
-      })
-      .catch(() => {});
-    ensureContextMenu();
+    (async () => {
+      try {
+        await ensureDefaultSettings();
+        await ensureContextMenu();
+      } catch (_err) {
+        // ignore
+      }
+    })();
   });
 }
 
 if (api.runtime.onStartup) {
   api.runtime.onStartup.addListener(() => {
-    ensureContextMenu();
+    (async () => {
+      try {
+        await ensureContextMenu();
+      } catch (_err) {
+        // ignore
+      }
+    })();
   });
 }
 
@@ -289,17 +973,83 @@ if (api.webRequest && api.webRequest.onBeforeRequest) {
   api.webRequest.onBeforeRequest.addListener(
     (details) => {
       if (details && details.method && details.method.toUpperCase() === "POST") {
-        recordRecentPost(details.url);
+        (async () => {
+          try {
+            await recordRecentPost(details.url);
+          } catch (_err) {
+            // ignore
+          }
+        })();
       }
     },
-    { urls: ["http://*/*", "https://*/*"] }
+    { urls: ["http://*/*", "https://*/*"] },
   );
 }
 
-api.downloads.onCreated.addListener((item) => {
-  handleCreated(item).catch(() => {});
-});
+if (api.webRequest && api.webRequest.onResponseStarted) {
+  api.webRequest.onResponseStarted.addListener(
+    (details) => {
+      (async () => {
+        try {
+          await handleMediaResponse(details);
+        } catch (_err) {
+          // ignore malformed or unexpected responses
+        }
+      })();
+    },
+    { urls: ["http://*/*", "https://*/*"], types: MEDIA_RESPONSE_TYPES },
+    ["responseHeaders"],
+  );
+}
 
-api.contextMenus.onClicked.addListener((info, tab) => {
-  handleContextClicked(info, tab).catch(() => {});
-});
+if (api.downloads && api.downloads.onCreated) {
+  api.downloads.onCreated.addListener((item) => {
+    (async () => {
+      try {
+        await handleCreated(item);
+      } catch (_err) {
+        // ignore
+      }
+    })();
+  });
+}
+
+if (api.contextMenus && api.contextMenus.onClicked) {
+  api.contextMenus.onClicked.addListener((info, tab) => {
+    (async () => {
+      try {
+        await handleContextClicked(info, tab);
+      } catch (_err) {
+        // ignore
+      }
+    })();
+  });
+}
+
+if (api.tabs && api.tabs.onRemoved) {
+  api.tabs.onRemoved.addListener((tabId) => {
+    (async () => {
+      try {
+        await clearTabMedia(tabId);
+      } catch (_err) {
+        // ignore
+      }
+    })();
+  });
+}
+
+if (api.tabs && api.tabs.onUpdated) {
+  api.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (!changeInfo || typeof changeInfo !== "object") return;
+    const navigated =
+      changeInfo.status === "loading" || typeof changeInfo.url === "string";
+    if (!navigated) return;
+    (async () => {
+      try {
+        await clearTabMedia(tabId);
+      } catch (_err) {
+        // ignore
+      }
+    })();
+  });
+}

@@ -1,14 +1,15 @@
 :root {
-  --ink-950: #07090b;
-  --ink-900: #0b0d10;
-  --ink-850: #12161b;
-  --ink-800: #181d24;
-  --bone-100: #f4efe6;
-  --bone-300: #cfc8bc;
-  --bone-500: #8d877d;
-  --sodium: #ff7a1a;
-  --verdigris: #3fb68b;
-  --blood: #d64545;
+  --ink-950: #0b0b0a;
+  --ink-900: #111110;
+  --ink-850: #161614;
+  --ink-800: #1d1d1a;
+  --bone-100: #ece8de;
+  --bone-300: #c9c1b4;
+  --bone-500: #8f897d;
+  --sodium: #e59a3c;
+  --verdigris: #6f8f7c;
+  --blood: #d46a5e;
+  --line: #3a3831;
 }
 
 * {
@@ -30,8 +31,27 @@ body {
   align-items: center;
   gap: 10px;
   padding-bottom: 10px;
-  border-bottom: 1px solid rgba(244, 239, 230, 0.14);
+}
+
+.top img {
+  border-radius: 4px;
+  border: 1px solid var(--line);
+}
+
+.rainbow-rule {
+  height: 3px;
   margin-bottom: 12px;
+  background: linear-gradient(
+    90deg,
+    #b7ff3c 0% 12.5%,
+    #ffe45c 12.5% 25%,
+    #e59a3c 25% 37.5%,
+    #d46a5e 37.5% 50%,
+    #ff5bd1 50% 62.5%,
+    #5b7cff 62.5% 75%,
+    #57e8e8 75% 87.5%,
+    #6f8f7c 87.5% 100%
+  );
 }
 
 .brand {
@@ -56,7 +76,7 @@ body {
 
 .card {
   background: var(--ink-850);
-  border: 1px solid rgba(244, 239, 230, 0.1);
+  border: 1px solid var(--line);
   padding: 11px 12px;
   margin-bottom: 10px;
 }
@@ -77,7 +97,7 @@ body {
 
 .dot.ok {
   background: var(--verdigris);
-  box-shadow: 0 0 8px rgba(63, 182, 139, 0.55);
+  box-shadow: 0 0 8px rgba(111, 143, 124, 0.65);
 }
 
 .dot.bad {
@@ -120,7 +140,7 @@ body {
   flex: 0 0 auto;
   border-radius: 10px;
   background: var(--ink-800);
-  border: 1px solid rgba(244, 239, 230, 0.2);
+  border: 1px solid rgba(236, 232, 222, 0.2);
   transition: background 120ms ease;
 }
 
@@ -137,13 +157,18 @@ body {
 }
 
 .toggle input:checked + .toggle-track {
-  background: rgba(255, 122, 26, 0.25);
+  background: rgba(229, 154, 60, 0.24);
   border-color: var(--sodium);
 }
 
 .toggle input:checked + .toggle-track::after {
   transform: translateX(16px);
   background: var(--sodium);
+}
+
+.toggle input:focus-visible + .toggle-track {
+  outline: 2px solid var(--sodium);
+  outline-offset: 2px;
 }
 
 .toggle-label {

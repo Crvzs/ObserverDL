@@ -18,6 +18,77 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_str(&raw).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
 }
 
+fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
+    assert!(bytes.len() >= 24, "truncated PNG header");
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (width, height)
+}
+
+fn assert_overlay_manifest(root: &Path, manifest: &Value) {
+    let content_scripts = manifest["content_scripts"]
+        .as_array()
+        .expect("content_scripts must be an array");
+    assert!(!content_scripts.is_empty(), "content_scripts must not be empty");
+    let mut injects_content_js = false;
+    for entry in content_scripts {
+        let matches = entry["matches"]
+            .as_array()
+            .expect("content_scripts matches array");
+        for required in ["http://*/*", "https://*/*"] {
+            assert!(
+                matches.iter().any(|value| value == required),
+                "content_scripts matches missing {required}"
+            );
+        }
+        assert_eq!(entry["run_at"], "document_idle");
+        assert_eq!(entry["all_frames"], true);
+        let js = entry["js"].as_array().expect("content_scripts js array");
+        for script in js {
+            let rel = script.as_str().expect("content script path string");
+            assert!(
+                root.join(rel).is_file(),
+                "{} content script {rel} missing",
+                root.display()
+            );
+            if rel == "content.js" {
+                injects_content_js = true;
+            }
+        }
+    }
+    assert!(injects_content_js, "content_scripts must inject content.js");
+
+    let resources = manifest["web_accessible_resources"]
+        .as_array()
+        .expect("web_accessible_resources must be an array");
+    let mut exposes_icon32 = false;
+    for entry in resources {
+        let files = entry["resources"]
+            .as_array()
+            .expect("web_accessible_resources resources array");
+        if files.iter().any(|value| value == "icons/icon32.png") {
+            let matches = entry["matches"]
+                .as_array()
+                .expect("web_accessible_resources matches array");
+            for required in ["http://*/*", "https://*/*"] {
+                assert!(
+                    matches.iter().any(|value| value == required),
+                    "web_accessible_resources matches missing {required}"
+                );
+            }
+            assert!(
+                root.join("icons/icon32.png").is_file(),
+                "web-accessible icons/icon32.png missing"
+            );
+            exposes_icon32 = true;
+        }
+    }
+    assert!(
+        exposes_icon32,
+        "web_accessible_resources must expose icons/icon32.png for the hover overlay"
+    );
+}
+
 fn assert_manifest_assets_exist(root: &Path, manifest: &Value) {
     let background = manifest["background"]["service_worker"]
         .as_str()
@@ -43,13 +114,14 @@ fn assert_manifest_assets_exist(root: &Path, manifest: &Value) {
         assert!(root.join(sibling).is_file(), "{} missing {sibling}", root.display());
     }
 
-    for map_key in ["default_icon", "icons"] {
-        let icons = manifest["action"][map_key]
-            .as_object()
-            .or_else(|| manifest[map_key].as_object())
-            .unwrap_or_else(|| panic!("{map_key} must be an object"));
+    for (map_key, icons) in [
+        ("default_icon", manifest["action"]["default_icon"].as_object()),
+        ("icons", manifest["icons"].as_object()),
+    ] {
+        let icons = icons.unwrap_or_else(|| panic!("{map_key} must be an object"));
         assert!(!icons.is_empty(), "{map_key} must list icon files");
         for (size, rel) in icons {
+            let expected: u32 = size.parse().expect("icon size key must be numeric");
             let rel = rel.as_str().expect("icon path string");
             let path = root.join(rel);
             assert!(path.is_file(), "{} icon {size} missing at {}", root.display(), rel);
@@ -59,8 +131,17 @@ fn assert_manifest_assets_exist(root: &Path, manifest: &Value) {
                 "icon {} is not a PNG",
                 path.display()
             );
+            let (width, height) = png_dimensions(&bytes);
+            assert_eq!(
+                (width, height),
+                (expected, expected),
+                "icon {} must be exactly {expected}x{expected}",
+                path.display()
+            );
         }
     }
+
+    assert_overlay_manifest(root, manifest);
 }
 
 #[test]
@@ -163,6 +244,7 @@ fn chromium_and_firefox_shared_scripts_match_canonical_shared_sources() {
     for browser in ["chromium", "firefox"] {
         for file in [
             "background.js",
+            "content.js",
             "popup.html",
             "popup.js",
             "popup.css",
@@ -179,6 +261,36 @@ fn chromium_and_firefox_shared_scripts_match_canonical_shared_sources() {
             );
         }
     }
+
+    let popup_html = std::fs::read_to_string(shared.join("popup.html")).unwrap();
+    assert!(popup_html.contains("id=\"overlay-toggle\""));
+    assert!(!popup_html.contains("<script>") && !popup_html.contains("onclick="));
+    let popup_js = std::fs::read_to_string(shared.join("popup.js")).unwrap();
+    assert!(popup_js.contains("videoOverlayEnabled"));
+    let background = std::fs::read_to_string(shared.join("background.js")).unwrap();
+    for needle in [
+        "get_tab_media",
+        "download_media_item",
+        "onResponseStarted",
+        "videoOverlayEnabled",
+        "bypass_required",
+        "grab_links",
+    ] {
+        assert!(background.contains(needle), "background.js missing {needle}");
+    }
+    assert!(!background.contains(".then("), "background.js must use async/await");
+    let content = std::fs::read_to_string(shared.join("content.js")).unwrap();
+    for needle in [
+        "attachShadow({ mode: \"closed\" })",
+        "getURL(\"icons/icon32.png\")",
+        "get_tab_media",
+        "download_media_item",
+        "Send page to Grabber (yt-dlp)",
+        "requestAnimationFrame",
+    ] {
+        assert!(content.contains(needle), "content.js missing {needle}");
+    }
+    assert!(!content.contains(".then("), "content.js must use async/await");
     assert!(root.join("README.md").is_file());
     let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
     assert!(readme.contains(CHROMIUM_EXTENSION_ID));

@@ -13,6 +13,7 @@ const api = hasBrowserNamespace ? browser : chrome;
 const statusDot = document.getElementById("status-dot");
 const statusText = document.getElementById("status-text");
 const catchToggle = document.getElementById("catch-toggle");
+const overlayToggle = document.getElementById("overlay-toggle");
 const sendTabButton = document.getElementById("send-tab");
 const feedback = document.getElementById("action-feedback");
 const extIdLabel = document.getElementById("ext-id");
@@ -78,21 +79,25 @@ async function refreshStatus() {
   }
 }
 
-async function loadToggle() {
+async function loadToggles() {
   try {
-    const stored = await callApi(api.storage.local, "get", { catchEnabled: true });
-    catchToggle.checked = !stored || stored.catchEnabled !== false;
+    const stored = await callApi(api.storage.local, "get", {
+      catchEnabled: true,
+      videoOverlayEnabled: true,
+    });
+    const values = stored || {};
+    catchToggle.checked = values.catchEnabled !== false;
+    overlayToggle.checked = values.videoOverlayEnabled !== false;
   } catch (_err) {
     catchToggle.checked = true;
+    overlayToggle.checked = true;
   }
 }
 
-async function saveToggle() {
+async function saveToggle(key, value, enabledMessage, pausedMessage) {
   try {
-    await callApi(api.storage.local, "set", { catchEnabled: catchToggle.checked });
-    feedback.textContent = catchToggle.checked
-      ? "Automatic catching enabled."
-      : "Automatic catching paused.";
+    await callApi(api.storage.local, "set", { [key]: value });
+    feedback.textContent = value ? enabledMessage : pausedMessage;
   } catch (_err) {
     feedback.textContent = "Could not save preference.";
   }
@@ -144,10 +149,23 @@ function showExtensionId() {
 
 document.addEventListener("DOMContentLoaded", () => {
   showExtensionId();
-  loadToggle();
+  loadToggles();
   refreshStatus();
   catchToggle.addEventListener("change", () => {
-    saveToggle();
+    saveToggle(
+      "catchEnabled",
+      catchToggle.checked,
+      "Automatic catching enabled.",
+      "Automatic catching paused.",
+    );
+  });
+  overlayToggle.addEventListener("change", () => {
+    saveToggle(
+      "videoOverlayEnabled",
+      overlayToggle.checked,
+      "Video hover button enabled.",
+      "Video hover button hidden.",
+    );
   });
   sendTabButton.addEventListener("click", () => {
     sendActiveTab();

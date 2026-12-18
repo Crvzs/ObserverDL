@@ -25,8 +25,22 @@ The canonical shared source lives in `extension/shared/`; the files inside `chro
   re-triggers the browser's own downloader once, so there is no interception loop.
 - **Context menu *Send to ObserverDL*:** right-click a link or selected text containing links
   to stage them in ObserverDL's **Grabber** and raise the window.
-- **Toolbar popup:** shows live native-host connection status, an on/off toggle for automatic
-  catching (enabled by default), and a *Send current tab to Grabber* button.
+- **Hover video download button (`content.js`):** hovering any visible `<video>` (even under
+  custom transparent player controls) shows a compact ObserverDL pill anchored to the player,
+  isolated in a closed Shadow DOM. Click **Download** for the best detected stream, open the
+  chevron menu to pick a quality/source (`1080p · MP4 · 14.2 MB`, etc.) or **Send page to
+  Grabber (yt-dlp)**, or click **×** to dismiss it for that video/tab session. Direct media is
+  sent to ObserverDL with in-memory session cookies and the page referer; if ObserverDL replies
+  `bypass_required`, the browser downloader takes over once so the file still saves. `.m3u8`
+  manifests and `blob:` players route to the Grabber (yt-dlp fallback).
+- **Passive media sniffer (`background.js`):** read-only `webRequest.onResponseStarted`
+  observation records direct video/audio responses per tab in memory-only session storage
+  (`chrome.storage.session`, with an in-memory fallback), skipping tiny (< 100 KB) files and
+  raw `.ts`/`.m4s` segments, capped at 20 deduplicated entries per tab, and cleared on tab
+  close or navigation.
+- **Toolbar popup:** shows live native-host connection status, on/off toggles for automatic
+  catching and the video hover button (`videoOverlayEnabled`, enabled by default), and a
+  *Send current tab to Grabber* button.
 
 ## Register the native host (no admin required)
 
@@ -71,13 +85,27 @@ Registry keys written (all per-user `HKCU`):
 3. The add-on ID is fixed as `observerdl@crvzs.xyz`, matching the Firefox host manifest's
    `allowed_extensions`.
 
-## Notes on the Chromium `"key"`
+## Notes on the Chromium `"key"` and Chrome Web Store packaging
 
 `extension/chromium/manifest.json` contains a fixed RSA-2048 public key (SPKI, base64) so the
 unpacked extension always gets the deterministic ID `hkmpepnonfpmdgmflficndmognnfpkcp` and
 matches the native-messaging host manifest's `allowed_origins`. No private key is stored in this
-repository. If you later publish to the Chrome Web Store, use your own keypair for the store
-item and regenerate the `allowed_origins` entry in the host registration code.
+repository.
+
+For Chrome Web Store uploads, run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-extension.ps1
+```
+
+That writes clean upload archives under `dist/`: `observerdl-chromium-cws-<version>.zip`
+(with `"key"` stripped from the packaged manifest only — the on-disk manifest is untouched) and
+`observerdl-firefox-amo-<version>.zip` (preserving `browser_specific_settings.gecko.id`). The
+Chrome Web Store assigns a Store Extension ID on first upload; paste it into
+`CHROMIUM_STORE_EXTENSION_ID` in `crates/native-host/src/registration.rs` and
+`ChromiumStoreExtensionId` in `installer/observerdl.iss` so both the Developer Mode ID and the
+Store ID are allowed. See [CHROMEWEBSTORE.md](../CHROMEWEBSTORE.md) and
+[PRIVACY.md](../PRIVACY.md).
 
 ## Troubleshooting
 
@@ -85,6 +113,10 @@ item and regenerate the `allowed_origins` entry in the host registration code.
   `observerdl-native-host.exe` sits in the same folder as `observerdl.exe`, then click
   **Register Browser Host** again in Settings.
 - **Extension ID mismatch:** only load `extension/chromium/` for Chromium browsers and
-  `extension/firefox/` for Firefox; do not copy or rename the folders.
+  `extension/firefox/` for Firefox; do not copy or rename the folders. If you installed the
+  extension from the Chrome Web Store, make sure its assigned Store ID is set in
+  `CHROMIUM_STORE_EXTENSION_ID` (and in the installer) and the native host was re-registered.
 - **No interception:** check the popup's catch toggle and confirm the site uses an `http://`
   or `https://` URL (blob/data/file downloads intentionally stay in the browser).
+- **No video hover button:** check the popup's **Video hover button** toggle; videos smaller
+  than 160×90 or hidden tracking pixels are intentionally ignored.
