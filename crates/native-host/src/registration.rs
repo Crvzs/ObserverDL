@@ -19,7 +19,7 @@ pub const CHROMIUM_EXTENSION_ID: &str = "hkmpepnonfpmdgmflficndmognnfpkcp";
 /// that ID here (and in `installer/observerdl.iss`'s `ChromiumStoreExtensionId`)
 /// so the native host manifest allows both the unpacked Developer Mode build
 /// and the store-installed build. `None` until the store item exists.
-pub const CHROMIUM_STORE_EXTENSION_ID: Option<&str> = None;
+pub const CHROMIUM_STORE_EXTENSION_ID: Option<&str> = Some("bipjbhkefkioggaocjgijjcccjknjhbn");
 
 /// Default registry root under `HKCU`.
 pub const DEFAULT_REGISTRY_ROOT: &str = "Software";

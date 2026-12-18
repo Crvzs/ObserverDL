@@ -103,7 +103,7 @@ const
   // Chrome Web Store extension ID assigned on the first dashboard upload.
   // Paste the 32-character ID here to authorize the store build alongside the
   // unpacked Developer Mode ID (keep empty until the store item exists).
-  ChromiumStoreExtensionId = '';
+  ChromiumStoreExtensionId = 'bipjbhkefkioggaocjgijjcccjknjhbn';
   FirefoxExtensionId = 'observerdl@crvzs.xyz';
   ChromeKey = 'Software\Google\Chrome\NativeMessagingHosts\xyz.crvzs.observerdl';
   EdgeKey = 'Software\Microsoft\Edge\NativeMessagingHosts\xyz.crvzs.observerdl';
