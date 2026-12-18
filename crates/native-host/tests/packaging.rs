@@ -104,12 +104,29 @@ fn build_release_script_has_required_flags_and_artifacts() {
         "ObserverDL-$Version-win64-portable.zip",
         "SHA256SUMS.txt",
         "observerdl.iss",
+        "Get-PeImportNames",
+        "forbidden MSVC runtime",
+        "vcruntime|msvcp|msvcr|concrt|vccorlib|vcomp|mfc",
     ] {
         assert!(
             raw.contains(needle),
             "scripts/build-release.ps1 missing {needle}"
         );
     }
+}
+
+#[test]
+fn cargo_config_statically_links_the_msvc_crt() {
+    let raw = std::fs::read_to_string(workspace_root().join(".cargo/config.toml"))
+        .expect("read .cargo/config.toml");
+    assert!(
+        raw.contains("[target.x86_64-pc-windows-msvc]"),
+        ".cargo/config.toml must configure x86_64-pc-windows-msvc"
+    );
+    assert!(
+        raw.contains("target-feature=+crt-static"),
+        ".cargo/config.toml must enable +crt-static"
+    );
 }
 
 #[cfg(windows)]
