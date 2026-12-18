@@ -25,7 +25,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sevenz-rust2 = { version = "0.27", features = ["aes256", "deflate", "zstd"] }
-sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
@@ -47,6 +46,7 @@ windows-sys = { version = "0.59", features = [
 axum = "0.8"
 crc32fast = "1"
 sevenz-rust2 = { version = "0.27", features = ["compress", "aes256"] }
+sha2 = "0.10"
 tempfile = "3"
 
 [[test]]
