@@ -23,6 +23,9 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
     #[cfg(windows)]
     {
+        // DX12 first (wgpu picks the inbox Microsoft Basic Render Driver / WARP
+        // software adapter when a VM has no GPU) with OpenGL as the fallback.
+        // Vulkan is deliberately excluded so no non-inbox driver or SDK is needed.
         setup.instance_descriptor.backends =
             eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::GL;
     }

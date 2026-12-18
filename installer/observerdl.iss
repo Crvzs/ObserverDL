@@ -7,6 +7,10 @@
 ;
 ; Everything installs under %LOCALAPPDATA%\ObserverDL and every registry write
 ; targets HKEY_CURRENT_USER. No UAC prompt is shown.
+;
+; All four shipped binaries statically link the MSVC C/C++ runtime (+crt-static),
+; so no Visual C++ Redistributable or other runtime prerequisite is required on
+; Windows 10/11 x64.
 
 #define MyAppName "ObserverDL"
 

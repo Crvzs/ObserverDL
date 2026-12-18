@@ -40,6 +40,7 @@ Download the latest release from [GitHub Releases](https://github.com/Crvzs/Obse
 
 - **Installer (`ObserverDL-*-win64-setup.exe`)** — per-user install under `%LOCALAPPDATA%\ObserverDL` (no administrator rights / UAC prompt required; registers the browser native-messaging host automatically).
 - **Portable (`ObserverDL-*-win64-portable.zip`)** — extract anywhere and run `observerdl.exe` (includes `portable.flag` so config and database stay alongside the executable).
+- **Zero runtime prerequisites** — every shipped binary statically links the MSVC C/C++ runtime (`+crt-static`), so nothing needs to be installed on a bare Windows 10/11 x64 system (no Visual C++ Redistributable).
 - **Checksums (`SHA256SUMS.txt`)** — SHA-256 hashes for both downloads.
 
 ## Building from Source (Windows 10/11 x64)
@@ -47,6 +48,8 @@ Download the latest release from [GitHub Releases](https://github.com/Crvzs/Obse
 Requirements:
 - Rust 1.85+ (`x86_64-pc-windows-msvc` toolchain)
 - Visual Studio Build Tools (MSVC linker)
+
+The workspace `.cargo/config.toml` enables `+crt-static` for `x86_64-pc-windows-msvc`, so build binaries (including test binaries) statically link the MSVC C/C++ runtime and release artifacts import no `VCRUNTIME140*` / `MSVCP140.dll` / other redistributable DLLs.
 
 ```powershell
 # Run the full test suite and Clippy checks

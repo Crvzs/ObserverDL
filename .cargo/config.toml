@@ -1,0 +1,7 @@
+# ObserverDL ships zero-prerequisite Windows 10/11 x64 builds.
+# Static CRT linking removes the dependency on VCRUNTIME140*.dll, MSVCP140.dll,
+# and the rest of the Visual C++ Redistributable. `cc-rs` automatically switches
+# C/C++ dependencies (unrar_sys, lua-src, libsqlite3-sys, zstd-sys, ...) from
+# /MD to /MT when the target feature includes `crt-static`.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
