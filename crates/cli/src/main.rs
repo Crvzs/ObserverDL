@@ -209,6 +209,7 @@ struct TestOverrides {
 
 impl TestOverrides {
     fn load() -> anyhow::Result<Self> {
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
         let mut overrides = Self::default();
         #[cfg(debug_assertions)]
         {
@@ -265,6 +266,7 @@ impl TestOverrides {
     }
 }
 
+#[cfg(debug_assertions)]
 fn parse_host_rewrites(raw: &str) -> anyhow::Result<BTreeMap<String, String>> {
     let mut rewrites = BTreeMap::new();
     for part in raw.split([';', ',']) {

@@ -79,7 +79,8 @@ jobs:
           OBSERVERDL_RESOLVER_PUBKEY_HEX: ${{ secrets.OBSERVERDL_RESOLVER_PUBKEY_HEX }}
         run: |
           $ErrorActionPreference = "Stop"
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 `
+          $ProgressPreference = "SilentlyContinue"
+          & .\scripts\build-release.ps1 `
             -Version "$env:RELEASE_VERSION" `
             -InnoCompiler "$env:INNO_COMPILER"
           if ($LASTEXITCODE -ne 0) {
