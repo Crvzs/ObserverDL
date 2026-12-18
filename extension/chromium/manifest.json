@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "ObserverDL Browser Bridge",
   "short_name": "ObserverDL",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Catch browser downloads into ObserverDL with ephemeral in-memory session cookies.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmEnNHVBxXvE669xqGKfYeTvR8zY3+DIP35DPpxyFpqw6Y0zFy+jhZq3NkYpk0A0WTFE8QoJyCty9EISJltxYk2gWDP9iU/xj3GvVY+quIBVBzAY7luiMSbLLF3O8v6x9kL8g7cac+Z3LB6jgqLpkkSr9rR/dZgBxWHl8NRFjhpF5UhkcHZUEq5M6NmteC97jHKLk7CzqRSZ/MaJgptPFpfTSOZtFDf59yKkSIIEZ5UdnXAcV8VqyV5qeg4vkDcNzicfq+cumgZ/svcfvJghNqMCia1gFuYKL+mhyGLDfWspeHj8L3VnUK0d59rz94cfCl05EV2we9MD5rOzmYi3hzQIDAQAB",
   "permissions": [
