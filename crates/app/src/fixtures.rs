@@ -54,6 +54,9 @@ fn base_settings() -> Settings {
         category_folders: CategoryFolders::for_base_dir(&default_download_dir),
         auto_check_updates: false,
         clipboard_watch: false,
+        minimize_to_tray_on_close: true,
+        launch_on_startup: false,
+        confirm_browser_downloads: true,
         auto_extract_archives: true,
         delete_archives_after_extract: false,
         proxy_pool_apply_to_http: false,
@@ -219,6 +222,8 @@ fn item(
         },
         status_note: None,
         selected: true,
+        created_at: "2026-12-21T14:02:00Z".into(),
+        updated_at: "2026-12-21T14:15:00Z".into(),
     }
 }
 
@@ -311,6 +316,8 @@ fn grabber_fixture() -> Fixture {
         extraction_note: None,
         custom_dest_dir: false,
         category_label: None,
+        created_at: "2026-12-21T14:02:00Z".into(),
+        updated_at: "2026-12-21T14:15:00Z".into(),
         downloads: season,
     });
 
@@ -339,6 +346,8 @@ fn grabber_fixture() -> Fixture {
         extraction_note: None,
         custom_dest_dir: false,
         category_label: Some("Compressed".into()),
+        created_at: "2026-12-21T14:05:00Z".into(),
+        updated_at: "2026-12-21T14:05:00Z".into(),
         downloads: vec![rate_limited],
     });
 
@@ -366,6 +375,8 @@ fn grabber_fixture() -> Fixture {
         extraction_note: None,
         custom_dest_dir: false,
         category_label: Some("Videos".into()),
+        created_at: "2026-12-21T14:08:00Z".into(),
+        updated_at: "2026-12-21T14:08:00Z".into(),
         downloads: vec![video],
     });
 
@@ -392,6 +403,8 @@ fn grabber_fixture() -> Fixture {
         extraction_note: None,
         custom_dest_dir: true,
         category_label: None,
+        created_at: "2026-12-21T14:10:00Z".into(),
+        updated_at: "2026-12-21T14:10:00Z".into(),
         downloads: vec![custom],
     });
 
@@ -427,6 +440,8 @@ fn downloads_fixture(drawer_open: bool) -> Fixture {
         extraction_note: None,
         custom_dest_dir: false,
         category_label: None,
+        created_at: "2026-12-21T13:45:00Z".into(),
+        updated_at: "2026-12-21T14:12:00Z".into(),
         downloads: vec![active],
     });
 
@@ -489,6 +504,8 @@ fn downloads_fixture(drawer_open: bool) -> Fixture {
         extraction_note: None,
         custom_dest_dir: false,
         category_label: None,
+        created_at: "2026-12-21T13:10:00Z".into(),
+        updated_at: "2026-12-21T13:58:00Z".into(),
         downloads: vec![quota, quota_part],
     });
 
@@ -516,6 +533,8 @@ fn downloads_fixture(drawer_open: bool) -> Fixture {
         extraction_note: Some("Password needed".into()),
         custom_dest_dir: false,
         category_label: None,
+        created_at: "2026-12-21T12:30:00Z".into(),
+        updated_at: "2026-12-21T13:20:00Z".into(),
         downloads: vec![locked],
     });
 
@@ -566,6 +585,8 @@ fn completed_fixture() -> Fixture {
         extraction_note: Some("Extracted 24 files".into()),
         custom_dest_dir: false,
         category_label: None,
+        created_at: "2026-12-20T18:10:00Z".into(),
+        updated_at: "2026-12-20T18:14:00Z".into(),
         downloads: vec![done],
     });
 
@@ -602,6 +623,8 @@ fn completed_fixture() -> Fixture {
         extraction_note: Some("Extracted 3 archives · 61 files".into()),
         custom_dest_dir: false,
         category_label: None,
+        created_at: "2026-12-21T09:00:00Z".into(),
+        updated_at: "2026-12-21T09:42:00Z".into(),
         downloads: photos,
     });
 
@@ -629,6 +652,8 @@ fn completed_fixture() -> Fixture {
         extraction_note: None,
         custom_dest_dir: false,
         category_label: None,
+        created_at: "2026-12-21T11:20:00Z".into(),
+        updated_at: "2026-12-21T11:36:00Z".into(),
         downloads: vec![video],
     });
 

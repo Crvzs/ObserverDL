@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -20,8 +22,9 @@ use observerdl_resolvers::YtDlpPreset;
 
 use crate::coordinator::{CoordinatorHandle, UiCommand};
 use crate::snapshot::{
-    format_bytes, format_eta, format_speed, state_pill_label, Badge, DownloadView, EngineState,
-    LogEntry, LogLevel, PackageView, SourceKind, UiSnapshot, View,
+    extract_source_host, format_bytes, format_eta, format_local_timestamp, format_speed,
+    state_pill_label, Badge, DownloadView, EngineState, LogEntry, LogLevel, PackageView,
+    SourceKind, UiSnapshot, View,
 };
 use crate::theme::{
     self, alpha, bone, ButtonKind, BLOOD, BONE_100, BONE_300, BONE_500, BONE_700, INK_700, INK_800,
@@ -45,6 +48,58 @@ struct RenameState {
     download_id: DownloadId,
     stem: String,
     locked_ext: Option<String>,
+}
+
+/// State filter tabs on the Downloads view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DownloadsFilter {
+    All,
+    Active,
+    Paused,
+    Failed,
+}
+
+impl DownloadsFilter {
+    const ALL: [DownloadsFilter; 4] = [Self::All, Self::Active, Self::Paused, Self::Failed];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Active => "ACTIVE",
+            Self::Paused => "PAUSED",
+            Self::Failed => "FAILED",
+        }
+    }
+}
+
+/// Source filter tabs on the Completed view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompletedSourceFilter {
+    All,
+    Direct,
+    Hoster,
+    Mega,
+    Video,
+}
+
+impl CompletedSourceFilter {
+    const ALL: [CompletedSourceFilter; 5] = [
+        Self::All,
+        Self::Direct,
+        Self::Hoster,
+        Self::Mega,
+        Self::Video,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Direct => "DIRECT",
+            Self::Hoster => "HOSTER",
+            Self::Mega => "MEGA",
+            Self::Video => "VIDEO",
+        }
+    }
 }
 
 /// Observer OS application state, shared by the live GUI and screenshot shell.
@@ -73,6 +128,17 @@ pub struct ObserverApp {
     rename_focus: Option<DownloadId>,
     /// Per-package file name filters in the Grabber.
     grabber_filters: HashMap<PackageId, String>,
+    /// Search query and state filter on the Downloads view.
+    downloads_search: String,
+    downloads_filter: DownloadsFilter,
+    /// Search query and source filter on the Completed view.
+    completed_search: String,
+    completed_source_filter: CompletedSourceFilter,
+    /// Optional handoff slot used in `run_and_return` mode to preserve the
+    /// live `CoordinatorHandle` when closing the window to the system tray.
+    coordinator_return: Option<Arc<Mutex<Option<CoordinatorHandle>>>>,
+    stay_in_tray: Arc<AtomicBool>,
+    tray_notified_shared: Option<Arc<AtomicBool>>,
 }
 
 impl ObserverApp {
@@ -114,6 +180,13 @@ impl ObserverApp {
             rename_download: None,
             rename_focus: None,
             grabber_filters: HashMap::new(),
+            downloads_search: String::new(),
+            downloads_filter: DownloadsFilter::All,
+            completed_search: String::new(),
+            completed_source_filter: CompletedSourceFilter::All,
+            coordinator_return: None,
+            stay_in_tray: Arc::new(AtomicBool::new(false)),
+            tray_notified_shared: None,
         }
     }
 
@@ -152,7 +225,28 @@ impl ObserverApp {
             rename_download: None,
             rename_focus: None,
             grabber_filters: HashMap::new(),
+            downloads_search: String::new(),
+            downloads_filter: DownloadsFilter::All,
+            completed_search: String::new(),
+            completed_source_filter: CompletedSourceFilter::All,
+            coordinator_return: None,
+            stay_in_tray: Arc::new(AtomicBool::new(false)),
+            tray_notified_shared: None,
         }
+    }
+
+    /// Configures close-to-tray handoff so `eframe` can destroy the window
+    /// (`run_and_return`) while keeping the background coordinator alive.
+    pub fn with_tray_handoff(
+        mut self,
+        coordinator_return: Arc<Mutex<Option<CoordinatorHandle>>>,
+        stay_in_tray: Arc<AtomicBool>,
+        tray_notified: Arc<AtomicBool>,
+    ) -> Self {
+        self.coordinator_return = Some(coordinator_return);
+        self.stay_in_tray = stay_in_tray;
+        self.tray_notified_shared = Some(tray_notified);
+        self
     }
 
     /// Configures the live app to open focused on the Grabber (used by `--focus-grabber`).
@@ -1297,12 +1391,23 @@ impl ObserverApp {
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
+        let total_packages = packages.len();
         let active_files: usize = packages
             .iter()
             .flat_map(|p| p.downloads.iter())
             .filter(|d| d.is_active())
             .count();
         let total_speed: u64 = packages.iter().map(PackageView::bytes_per_sec).sum();
+        let is_filtered =
+            !self.downloads_search.trim().is_empty() || self.downloads_filter != DownloadsFilter::All;
+        let filtered: Vec<PackageView> = packages
+            .into_iter()
+            .filter(|pkg| {
+                downloads_package_matches(pkg, &self.downloads_search, self.downloads_filter)
+            })
+            .collect();
+        let mut reset_filters = false;
+        let mut clipboard_empty_notice = false;
 
         egui::ScrollArea::vertical()
             .id_salt("downloads-scroll")
@@ -1313,7 +1418,7 @@ impl ObserverApp {
                     ui,
                     View::Downloads.number(),
                     View::Downloads.title(),
-                    &format!("{} active package(s)", packages.len()),
+                    &format!("{} active package(s)", total_packages),
                 );
                 ui.add_space(12.0);
 
@@ -1334,7 +1439,7 @@ impl ObserverApp {
                 });
                 ui.add_space(12.0);
 
-                if packages.is_empty() {
+                if total_packages == 0 {
                     empty_state(
                         ui,
                         "NOTHING DOWNLOADING",
@@ -1343,12 +1448,94 @@ impl ObserverApp {
                     return;
                 }
 
-                for package in packages {
+                ui.horizontal_wrapped(|ui| {
+                    let has_text = !self.downloads_search.is_empty();
+                    let mut menu_action: Option<TextMenuAction> = None;
+                    let response = ui.add(
+                        TextEdit::singleline(&mut self.downloads_search)
+                            .desired_width(280.0)
+                            .hint_text("Search files, packages, or sites..."),
+                    );
+                    response.context_menu(|ui| {
+                        single_line_context_menu(ui, has_text, &mut menu_action);
+                    });
+                    match menu_action {
+                        Some(TextMenuAction::Paste) => {
+                            if let Some(text) = read_clipboard_nonempty() {
+                                self.downloads_search = normalize_single_line(&text);
+                            } else {
+                                clipboard_empty_notice = true;
+                            }
+                        }
+                        Some(TextMenuAction::Clear) => self.downloads_search.clear(),
+                        None => {}
+                    }
+                    if has_text && theme::small(ui, "CLEAR").clicked() {
+                        self.downloads_search.clear();
+                    }
+                    ui.add_space(8.0);
+                    for option in DownloadsFilter::ALL {
+                        let active = self.downloads_filter == option;
+                        if footer_button(ui, option.label(), active) {
+                            self.downloads_filter = option;
+                        }
+                    }
+                    if is_filtered {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Showing {} of {}",
+                                filtered.len(),
+                                total_packages
+                            ))
+                            .font(theme::mono(8.5))
+                            .color(BONE_500),
+                        );
+                    }
+                });
+                ui.add_space(10.0);
+
+                if filtered.is_empty() {
+                    theme::card_frame().show(ui, |ui| {
+                        ui.add_space(14.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("NO MATCHING DOWNLOADS")
+                                    .font(theme::display(18.0))
+                                    .color(BONE_300),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Try a different search term or state filter.")
+                                    .font(theme::ui_font(11.0))
+                                    .color(BONE_500),
+                            );
+                            ui.add_space(8.0);
+                            if theme::button(ui, "Reset Filters", ButtonKind::Secondary, true)
+                                .clicked()
+                            {
+                                reset_filters = true;
+                            }
+                        });
+                        ui.add_space(14.0);
+                    });
+                    return;
+                }
+
+                for package in filtered {
                     self.draw_download_package(ui, &package);
                     ui.add_space(12.0);
                 }
                 ui.add_space(20.0);
             });
+
+        if clipboard_empty_notice {
+            self.notify_clipboard_empty();
+        }
+        if reset_filters {
+            self.downloads_search.clear();
+            self.downloads_filter = DownloadsFilter::All;
+        }
     }
 
     fn draw_download_package(&mut self, ui: &mut Ui, package: &PackageView) {
@@ -1378,16 +1565,25 @@ impl ObserverApp {
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} / {}  ·  {}  ·  {}",
+                let mut meta_parts = vec![
+                    format!(
+                        "{} / {}",
                         format_bytes(package.downloaded_bytes()),
-                        format_bytes(package.total_bytes()),
-                        format_speed(package.bytes_per_sec()),
-                        package.dest_dir.display()
-                    ))
-                    .font(theme::mono(9.0))
-                    .color(BONE_300),
+                        format_bytes(package.total_bytes())
+                    ),
+                    format_speed(package.bytes_per_sec()),
+                ];
+                if let Some(host) = package.source_host() {
+                    meta_parts.push(host);
+                }
+                if let Some(ts) = package.display_timestamp() {
+                    meta_parts.push(ts);
+                }
+                meta_parts.push(package.dest_dir.display().to_string());
+                ui.label(
+                    RichText::new(meta_parts.join("  ·  "))
+                        .font(theme::mono(9.0))
+                        .color(BONE_300),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -1493,11 +1689,30 @@ impl ObserverApp {
             });
 
             ui.add_space(3.0);
-            ui.label(
-                RichText::new(download.status_text())
-                    .font(theme::ui_font(11.0))
-                    .color(state_color),
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(download.status_text())
+                        .font(theme::ui_font(11.0))
+                        .color(state_color),
+                );
+                if let Some(host) = extract_source_host(&download.url) {
+                    ui.label(RichText::new("·").font(theme::mono(8.0)).color(BONE_700));
+                    ui.label(
+                        RichText::new(host)
+                            .font(theme::mono(8.0))
+                            .color(BONE_500),
+                    )
+                    .on_hover_text(&download.url);
+                }
+                if let Some(ts) = format_local_timestamp(&download.created_at) {
+                    ui.label(RichText::new("·").font(theme::mono(8.0)).color(BONE_700));
+                    ui.label(
+                        RichText::new(ts)
+                            .font(theme::mono(8.0))
+                            .color(BONE_500),
+                    );
+                }
+            });
 
             if download.state == DownloadState::PasswordNeeded {
                 ui.add_space(6.0);
@@ -1552,14 +1767,36 @@ impl ObserverApp {
     }
 
     fn draw_completed(&mut self, ui: &mut Ui) {
-        let packages = self
+        let mut packages = self
             .snapshot
             .completed_packages()
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
+        // Show most recently completed packages first.
+        packages.sort_by(|left, right| {
+            right
+                .sort_timestamp()
+                .cmp(left.sort_timestamp())
+                .then_with(|| right.id.0.cmp(&left.id.0))
+        });
+        let total_packages = packages.len();
         let completed_files: usize = packages.iter().map(|p| p.downloads.len()).sum();
         let total_bytes: u64 = packages.iter().map(PackageView::total_bytes).sum();
+        let is_filtered = !self.completed_search.trim().is_empty()
+            || self.completed_source_filter != CompletedSourceFilter::All;
+        let filtered: Vec<PackageView> = packages
+            .into_iter()
+            .filter(|pkg| {
+                completed_package_matches(
+                    pkg,
+                    &self.completed_search,
+                    self.completed_source_filter,
+                )
+            })
+            .collect();
+        let mut reset_filters = false;
+        let mut clipboard_empty_notice = false;
 
         egui::ScrollArea::vertical()
             .id_salt("completed-scroll")
@@ -1570,12 +1807,12 @@ impl ObserverApp {
                     ui,
                     View::Completed.number(),
                     View::Completed.title(),
-                    &format!("{} finished package(s)", packages.len()),
+                    &format!("{} finished package(s)", total_packages),
                 );
                 ui.add_space(12.0);
 
                 ui.horizontal(|ui| {
-                    theme::stat_cell(ui, "PACKAGES", &packages.len().to_string(), VERDIGRIS);
+                    theme::stat_cell(ui, "PACKAGES", &total_packages.to_string(), VERDIGRIS);
                     ui.add_space(28.0);
                     theme::stat_cell(ui, "FILES", &completed_files.to_string(), BONE_100);
                     ui.add_space(28.0);
@@ -1585,7 +1822,7 @@ impl ObserverApp {
                             ui,
                             "Clear Completed",
                             ButtonKind::Secondary,
-                            !packages.is_empty(),
+                            total_packages > 0,
                         )
                         .clicked()
                         {
@@ -1595,7 +1832,7 @@ impl ObserverApp {
                 });
                 ui.add_space(12.0);
 
-                if packages.is_empty() {
+                if total_packages == 0 {
                     empty_state(
                         ui,
                         "NO COMPLETED PACKAGES YET",
@@ -1604,7 +1841,81 @@ impl ObserverApp {
                     return;
                 }
 
-                for package in packages {
+                ui.horizontal_wrapped(|ui| {
+                    let has_text = !self.completed_search.is_empty();
+                    let mut menu_action: Option<TextMenuAction> = None;
+                    let response = ui.add(
+                        TextEdit::singleline(&mut self.completed_search)
+                            .desired_width(280.0)
+                            .hint_text("Search completed files, sites, or folders..."),
+                    );
+                    response.context_menu(|ui| {
+                        single_line_context_menu(ui, has_text, &mut menu_action);
+                    });
+                    match menu_action {
+                        Some(TextMenuAction::Paste) => {
+                            if let Some(text) = read_clipboard_nonempty() {
+                                self.completed_search = normalize_single_line(&text);
+                            } else {
+                                clipboard_empty_notice = true;
+                            }
+                        }
+                        Some(TextMenuAction::Clear) => self.completed_search.clear(),
+                        None => {}
+                    }
+                    if has_text && theme::small(ui, "CLEAR").clicked() {
+                        self.completed_search.clear();
+                    }
+                    ui.add_space(8.0);
+                    for option in CompletedSourceFilter::ALL {
+                        let active = self.completed_source_filter == option;
+                        if footer_button(ui, option.label(), active) {
+                            self.completed_source_filter = option;
+                        }
+                    }
+                    if is_filtered {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Showing {} of {}",
+                                filtered.len(),
+                                total_packages
+                            ))
+                            .font(theme::mono(8.5))
+                            .color(BONE_500),
+                        );
+                    }
+                });
+                ui.add_space(10.0);
+
+                if filtered.is_empty() {
+                    theme::card_frame().show(ui, |ui| {
+                        ui.add_space(14.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("NO MATCHING COMPLETED PACKAGES")
+                                    .font(theme::display(18.0))
+                                    .color(BONE_300),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Try a different search term or source filter.")
+                                    .font(theme::ui_font(11.0))
+                                    .color(BONE_500),
+                            );
+                            ui.add_space(8.0);
+                            if theme::button(ui, "Reset Filters", ButtonKind::Secondary, true)
+                                .clicked()
+                            {
+                                reset_filters = true;
+                            }
+                        });
+                        ui.add_space(14.0);
+                    });
+                    return;
+                }
+
+                for package in filtered {
                     let extraction = package.extraction_note.clone();
                     theme::card_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1625,16 +1936,46 @@ impl ObserverApp {
                             });
                         });
                         ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "{}  ·  {}  ·  {}",
-                                package.source.label(),
-                                format_bytes(package.total_bytes()),
-                                package.dest_dir.display()
-                            ))
-                            .font(theme::mono(9.0))
-                            .color(BONE_500),
-                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(package.source.label())
+                                    .font(theme::mono(9.0))
+                                    .color(BONE_300),
+                            );
+                            if let Some(host) = package.source_host() {
+                                ui.label(RichText::new("·").font(theme::mono(9.0)).color(BONE_700));
+                                let host_label = ui.label(
+                                    RichText::new(host)
+                                        .font(theme::mono(9.0))
+                                        .color(SODIUM),
+                                );
+                                if let Some(first_url) =
+                                    package.downloads.first().map(|d| d.url.as_str())
+                                {
+                                    host_label.on_hover_text(first_url);
+                                }
+                            }
+                            ui.label(RichText::new("·").font(theme::mono(9.0)).color(BONE_700));
+                            ui.label(
+                                RichText::new(format_bytes(package.total_bytes()))
+                                    .font(theme::mono(9.0))
+                                    .color(BONE_500),
+                            );
+                            if let Some(ts) = package.display_timestamp() {
+                                ui.label(RichText::new("·").font(theme::mono(9.0)).color(BONE_700));
+                                ui.label(
+                                    RichText::new(ts)
+                                        .font(theme::mono(9.0))
+                                        .color(BONE_300),
+                                );
+                            }
+                            ui.label(RichText::new("·").font(theme::mono(9.0)).color(BONE_700));
+                            ui.label(
+                                RichText::new(package.dest_dir.display().to_string())
+                                    .font(theme::mono(9.0))
+                                    .color(BONE_500),
+                            );
+                        });
                         if let Some(note) = &extraction {
                             ui.label(
                                 RichText::new(note)
@@ -1646,6 +1987,34 @@ impl ObserverApp {
                         for download in &package.downloads {
                             ui.horizontal(|ui| {
                                 theme::checkmark(ui, 12.0, VERDIGRIS);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}  ·  {}",
+                                        format_bytes(
+                                            download
+                                                .total_bytes
+                                                .unwrap_or(download.downloaded_bytes)
+                                        ),
+                                        download.filename
+                                    ))
+                                    .font(theme::mono(8.0))
+                                    .color(BONE_300),
+                                );
+                                if let Some(host) = extract_source_host(&download.url) {
+                                    ui.label(
+                                        RichText::new(format!("· {host}"))
+                                            .font(theme::mono(7.5))
+                                            .color(BONE_500),
+                                    )
+                                    .on_hover_text(&download.url);
+                                }
+                                if let Some(ts) = format_local_timestamp(&download.updated_at) {
+                                    ui.label(
+                                        RichText::new(format!("· {ts}"))
+                                            .font(theme::mono(7.5))
+                                            .color(BONE_500),
+                                    );
+                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if theme::small(ui, "REVEAL FILE").clicked() {
                                         match resolve_safe_child_path(
@@ -1660,19 +2029,6 @@ impl ObserverApp {
                                             }),
                                         }
                                     }
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}  ·  {}",
-                                            format_bytes(
-                                                download
-                                                    .total_bytes
-                                                    .unwrap_or(download.downloaded_bytes)
-                                            ),
-                                            download.filename
-                                        ))
-                                        .font(theme::mono(8.0))
-                                        .color(BONE_500),
-                                    );
                                 });
                             });
                         }
@@ -1681,6 +2037,14 @@ impl ObserverApp {
                 }
                 ui.add_space(20.0);
             });
+
+        if clipboard_empty_notice {
+            self.notify_clipboard_empty();
+        }
+        if reset_filters {
+            self.completed_search.clear();
+            self.completed_source_filter = CompletedSourceFilter::All;
+        }
     }
 
     fn draw_resolvers(&mut self, ui: &mut Ui) {
@@ -1986,6 +2350,37 @@ impl ObserverApp {
                 });
 
                 ui.add_space(12.0);
+                settings_section(ui, "WINDOW & STARTUP", |ui| {
+                    if ui
+                        .checkbox(
+                            &mut next.minimize_to_tray_on_close,
+                            RichText::new("Keep running in system tray when window is closed")
+                                .font(theme::ui_font(11.5)),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut next.launch_on_startup,
+                            RichText::new("Launch ObserverDL minimized on Windows startup")
+                                .font(theme::ui_font(11.5)),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Right-click the system tray icon → Quit ObserverDL to exit completely. Startup writes HKCU\\...\\Run only (no admin required).",
+                        )
+                        .font(theme::mono(8.0))
+                        .color(BONE_500),
+                    );
+                });
+
+                ui.add_space(12.0);
                 settings_section(ui, "CATEGORY FOLDERS", |ui| {
                     if ui
                         .checkbox(
@@ -2220,6 +2615,28 @@ impl ObserverApp {
 
                 ui.add_space(12.0);
                 settings_section(ui, "BROWSER EXTENSION HOST (HKCU)", |ui| {
+                    if ui
+                        .checkbox(
+                            &mut next.confirm_browser_downloads,
+                            RichText::new(
+                                "Ask for filename and folder before starting browser downloads",
+                            )
+                            .font(theme::ui_font(11.5)),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Opens a compact confirmation popup for browser-caught files and hover video downloads. Uncheck to start immediately in the background.",
+                        )
+                        .font(theme::mono(8.0))
+                        .color(BONE_500),
+                    );
+                    ui.add_space(2.0);
+                    theme::hairline(ui);
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new(
                             "Per-user native-messaging host · no administrator rights or UAC required",
@@ -2489,6 +2906,15 @@ impl ObserverApp {
                     );
                     if let Some(d) = &download {
                         kv(&mut columns[1], "Source", d.source.label());
+                        if let Some(host) = extract_source_host(&d.url) {
+                            kv(&mut columns[1], "Site", &host);
+                        }
+                        if let Some(added) = format_local_timestamp(&d.created_at) {
+                            kv(&mut columns[1], "Added", &added);
+                        }
+                        if let Some(updated) = format_local_timestamp(&d.updated_at) {
+                            kv(&mut columns[1], "Updated", &updated);
+                        }
                         kv(&mut columns[1], "Backend", &format!("{:?}", d.backend));
                         kv(
                             &mut columns[1],
@@ -2657,17 +3083,31 @@ impl ObserverApp {
         if let Some(snapshot) = coordinator.try_recv_snapshot() {
             self.snapshot = snapshot;
         }
+        if let Some(view) = tray::take_pending_view() {
+            self.view = view;
+        }
         if coordinator.take_focus_grabber_request() {
             self.view = View::Grabber;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        if coordinator.take_focus_window_request() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
 
-        // System tray menu & icon click events.
+        // Fallback tray event drain (live Windows tray handles actions directly on its thread).
         for action in tray::poll_tray_actions() {
             match action {
                 TrayAction::Open => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::OpenCompleted => {
+                    self.view = View::Completed;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -2685,23 +3125,46 @@ impl ObserverApp {
             }
         }
 
-        // Minimize cleanly to the system tray if closed while transfers are active.
+        // Hide cleanly to the system tray on close when background mode is enabled
+        // or while transfers are still active.
         let close_requested = ctx.input(|input| input.viewport().close_requested());
+        let active = self.snapshot.engine_state == EngineState::Active;
         if close_requested
             && !self.force_quit
             && tray::is_tray_installed()
-            && self.snapshot.engine_state == EngineState::Active
+            && (self.snapshot.settings.minimize_to_tray_on_close || active)
         {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            if !self.minimized_to_tray_notified {
-                self.minimized_to_tray_notified = true;
+            let already_notified = self
+                .tray_notified_shared
+                .as_ref()
+                .map(|flag| flag.swap(true, Ordering::SeqCst))
+                .unwrap_or_else(|| {
+                    let prev = self.minimized_to_tray_notified;
+                    self.minimized_to_tray_notified = true;
+                    prev
+                });
+            if !already_notified {
+                let body = if active {
+                    "Active downloads continue quietly in the background"
+                } else {
+                    "Running in the background — right-click the tray icon to quit"
+                };
                 self.dispatch(UiCommand::Notify {
                     title: format!("{} minimized to tray", branding::APP_NAME),
-                    body: "Active downloads continue quietly in the background".to_string(),
+                    body: body.to_string(),
                     is_error: false,
                 });
             }
+            if self.coordinator_return.is_some() {
+                // Let eframe close and destroy the window completely so ControlFlow::Poll
+                // cannot spin while hidden; Drop hands the live CoordinatorHandle back.
+                self.stay_in_tray.store(true, Ordering::SeqCst);
+                return;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            tray::schedule_memory_trim_when_hidden();
+            return;
         }
 
         // Global Ctrl+V paste (when no text input owns focus) stages links directly into Grabber.
@@ -2776,13 +3239,25 @@ impl ObserverApp {
             self.last_clipboard_poll = None;
         }
 
-        ctx.request_repaint_after(Duration::from_millis(80));
+        // Event-driven repaints: Coordinator::emit() calls request_repaint_if_visible(),
+        // so when idle (and clipboard_watch is off) eframe sleeps at 0% CPU.
+        if self.snapshot.settings.clipboard_watch {
+            ctx.request_repaint_after(Duration::from_millis(750));
+        }
     }
 }
 
 impl Drop for ObserverApp {
     fn drop(&mut self) {
         if let Some(mut coordinator) = self.coordinator.take() {
+            if self.stay_in_tray.load(Ordering::SeqCst) {
+                if let Some(slot) = self.coordinator_return.as_ref() {
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(coordinator);
+                        return;
+                    }
+                }
+            }
             coordinator.shutdown();
         }
     }
@@ -3274,6 +3749,64 @@ fn download_matches_filter(download: &DownloadView, filter: &str) -> bool {
     download.filename.to_lowercase().contains(&needle)
 }
 
+fn package_matches_query(pkg: &PackageView, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    if pkg.name.to_lowercase().contains(&needle)
+        || pkg.dest_dir.to_string_lossy().to_lowercase().contains(&needle)
+        || pkg
+            .category_label
+            .as_deref()
+            .is_some_and(|c| c.to_lowercase().contains(&needle))
+    {
+        return true;
+    }
+    pkg.downloads.iter().any(|dl| {
+        dl.filename.to_lowercase().contains(&needle)
+            || dl.url.to_lowercase().contains(&needle)
+            || extract_source_host(&dl.url).is_some_and(|h| h.contains(&needle))
+    })
+}
+
+fn downloads_package_matches(pkg: &PackageView, query: &str, filter: DownloadsFilter) -> bool {
+    if !package_matches_query(pkg, query) {
+        return false;
+    }
+    match filter {
+        DownloadsFilter::All => true,
+        DownloadsFilter::Active => pkg.downloads.iter().any(DownloadView::is_active),
+        DownloadsFilter::Paused => pkg
+            .downloads
+            .iter()
+            .any(|d| matches!(d.state, DownloadState::Paused | DownloadState::PausedQuota)),
+        DownloadsFilter::Failed => pkg
+            .downloads
+            .iter()
+            .any(|d| matches!(d.state, DownloadState::Failed | DownloadState::PasswordNeeded)),
+    }
+}
+
+fn completed_package_matches(
+    pkg: &PackageView,
+    query: &str,
+    source_filter: CompletedSourceFilter,
+) -> bool {
+    if !package_matches_query(pkg, query) {
+        return false;
+    }
+    match source_filter {
+        CompletedSourceFilter::All => true,
+        CompletedSourceFilter::Direct => pkg.source == SourceKind::Direct,
+        CompletedSourceFilter::Hoster => pkg.source == SourceKind::Hoster,
+        CompletedSourceFilter::Mega => {
+            matches!(pkg.source, SourceKind::MegaFile | SourceKind::MegaFolder)
+        }
+        CompletedSourceFilter::Video => pkg.source == SourceKind::Video,
+    }
+}
+
 fn dynamic_tag(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, border: Color32) {
     let width = ui.fonts(|fonts| {
         fonts
@@ -3283,4 +3816,84 @@ fn dynamic_tag(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, border: Color3
     }) + 16.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
     theme::paint_tag(ui.painter(), rect, text, fg, bg, border);
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn sample_pkg(source: SourceKind, state: DownloadState, url: &str) -> PackageView {
+        PackageView {
+            id: PackageId(1),
+            name: "Release Bundle".into(),
+            dest_dir: PathBuf::from(r"C:\Downloads\Compressed"),
+            auto_extract: true,
+            source,
+            badge: Badge::Online,
+            extraction_note: None,
+            custom_dest_dir: false,
+            category_label: Some("Compressed".into()),
+            created_at: "2026-12-21T10:00:00Z".into(),
+            updated_at: "2026-12-21T10:05:00Z".into(),
+            downloads: vec![DownloadView {
+                id: DownloadId(1),
+                package_id: PackageId(1),
+                filename: "ObserverDL.zip".into(),
+                url: url.into(),
+                backend: BackendKind::HttpSegmented,
+                state,
+                total_bytes: Some(1024),
+                downloaded_bytes: 512,
+                bytes_per_sec: 128,
+                segments: Vec::new(),
+                error: None,
+                badge: Badge::Online,
+                source,
+                preset: YtDlpPreset::Best,
+                available_presets: Vec::new(),
+                status_note: None,
+                selected: true,
+                created_at: "2026-12-21T10:00:00Z".into(),
+                updated_at: "2026-12-21T10:05:00Z".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn downloads_search_and_state_filter_match_expected_fields() {
+        let pkg = sample_pkg(
+            SourceKind::Direct,
+            DownloadState::PausedQuota,
+            "https://www.github.com/Crvzs/ObserverDL/releases/v0.2.1",
+        );
+        assert!(downloads_package_matches(&pkg, "", DownloadsFilter::All));
+        assert!(downloads_package_matches(&pkg, "observer", DownloadsFilter::Paused));
+        assert!(downloads_package_matches(&pkg, "github.com", DownloadsFilter::Paused));
+        assert!(downloads_package_matches(&pkg, "compressed", DownloadsFilter::All));
+        assert!(!downloads_package_matches(&pkg, "github.com", DownloadsFilter::Active));
+        assert!(!downloads_package_matches(&pkg, "nonexistent", DownloadsFilter::All));
+    }
+
+    #[test]
+    fn completed_source_filter_groups_mega_variants() {
+        let mega_folder = sample_pkg(
+            SourceKind::MegaFolder,
+            DownloadState::Completed,
+            "https://mega.nz/folder/abc#key",
+        );
+        let mega_file = sample_pkg(
+            SourceKind::MegaFile,
+            DownloadState::Completed,
+            "https://mega.nz/file/abc#key",
+        );
+        let video = sample_pkg(
+            SourceKind::Video,
+            DownloadState::Completed,
+            "https://www.youtube.com/watch?v=123",
+        );
+        assert!(completed_package_matches(&mega_folder, "mega.nz", CompletedSourceFilter::Mega));
+        assert!(completed_package_matches(&mega_file, "", CompletedSourceFilter::Mega));
+        assert!(!completed_package_matches(&video, "", CompletedSourceFilter::Mega));
+        assert!(completed_package_matches(&video, "youtube.com", CompletedSourceFilter::Video));
+    }
 }

@@ -296,3 +296,33 @@ fn chromium_and_firefox_shared_scripts_match_canonical_shared_sources() {
     assert!(readme.contains(CHROMIUM_EXTENSION_ID));
     assert!(readme.contains(branding::FIREFOX_EXTENSION_ID));
 }
+
+#[test]
+fn background_script_ignores_historical_or_non_active_downloads() {
+    let root = extension_root();
+    let background = std::fs::read_to_string(root.join("shared/background.js")).unwrap();
+    for needle in [
+        "MAX_CATCH_AGE_MS",
+        "function isFreshActiveDownload(",
+        "item.state !== \"in_progress\"",
+        "item.endTime",
+        "item.paused === true",
+        "Date.parse(item.startTime)",
+        "if (!isFreshActiveDownload(item)) return;",
+    ] {
+        assert!(
+            background.contains(needle),
+            "shared/background.js missing historical download guard: {needle}"
+        );
+    }
+    let handle_idx = background
+        .find("async function handleCreated(")
+        .expect("handleCreated missing");
+    let guard_idx = background
+        .find("if (!isFreshActiveDownload(item)) return;")
+        .expect("isFreshActiveDownload call missing");
+    assert!(
+        guard_idx > handle_idx,
+        "isFreshActiveDownload(item) must be called inside handleCreated"
+    );
+}

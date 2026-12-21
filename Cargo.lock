@@ -3314,6 +3314,7 @@ dependencies = [
  "observerdl-native-host",
  "observerdl-resolvers",
  "png",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
@@ -3324,6 +3325,7 @@ dependencies = [
  "tokio-util",
  "tray-icon",
  "url",
+ "windows-sys 0.59.0",
  "winresource",
  "zip",
 ]

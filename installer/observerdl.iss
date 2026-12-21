@@ -70,6 +70,10 @@ SetupLogging=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "autostart"; Description: "Start ObserverDL minimized in the system tray when Windows starts"; GroupDescription: "Additional options:"; Flags: unchecked
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ObserverDL"; ValueData: """{app}\observerdl.exe"" --start-minimized"; Tasks: autostart; Flags: uninsdeletevalue
 
 [Files]
 Source: "{#StageDir}\observerdl.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -209,5 +213,8 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
+  begin
     RemoveHostManifests();
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ObserverDL');
+  end;
 end;

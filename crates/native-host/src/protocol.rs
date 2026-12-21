@@ -100,6 +100,8 @@ pub fn wipe_bytes(bytes: &mut [u8]) {
 pub enum BridgeRequest {
     /// Health check used by the extension popup.
     Ping,
+    /// Raises and focuses the running desktop window (single-instance handoff).
+    FocusWindow,
     /// Direct `downloads.onCreated` catch that auto-starts immediately.
     CatchDownload {
         /// Validated `http://` or `https://` download URL.
@@ -131,6 +133,7 @@ impl fmt::Debug for BridgeRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ping => f.write_str("Ping"),
+            Self::FocusWindow => f.write_str("FocusWindow"),
             Self::CatchDownload {
                 url,
                 filename,
@@ -447,7 +450,7 @@ fn validate_header_value(name: &str, value: &str) -> Result<(), String> {
 /// Validates every field of a bridge request.
 pub fn validate_request(request: &BridgeRequest) -> Result<(), String> {
     match request {
-        BridgeRequest::Ping => Ok(()),
+        BridgeRequest::Ping | BridgeRequest::FocusWindow => Ok(()),
         BridgeRequest::CatchDownload {
             url,
             filename,

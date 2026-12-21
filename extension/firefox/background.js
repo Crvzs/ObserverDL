@@ -8,6 +8,7 @@ const NATIVE_HOST = "xyz.crvzs.observerdl";
 const CONTEXT_MENU_ID = "observerdl-send-to-grabber";
 const DEFAULT_BYPASS_TTL_SECS = 60;
 const POST_TRACK_TTL_MS = 15_000;
+const MAX_CATCH_AGE_MS = 30_000;
 const MAX_URLS_PER_SELECTION = 256;
 const URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
 
@@ -646,8 +647,23 @@ async function isOverlayEnabled() {
 // Browser download catching
 // ---------------------------------------------------------------------------
 
+function isFreshActiveDownload(item, nowMs = Date.now()) {
+  if (!item || typeof item !== "object") return false;
+  if (typeof item.state === "string" && item.state !== "in_progress") return false;
+  if (item.endTime) return false;
+  if (item.paused === true) return false;
+  if (typeof item.startTime === "string" && item.startTime.length > 0) {
+    const startMs = Date.parse(item.startTime);
+    if (Number.isFinite(startMs) && nowMs - startMs > MAX_CATCH_AGE_MS) {
+      return false;
+    }
+  }
+  return true;
+}
+
 async function handleCreated(item) {
   if (!item || typeof item.url !== "string") return;
+  if (!isFreshActiveDownload(item)) return;
   const url = item.url;
   // Leave non-HTTP(S), blob:, data:, file:, POST-initiated, and extension-initiated downloads untouched.
   if (!isHttpUrl(url)) return;

@@ -174,6 +174,10 @@ pub struct DownloadView {
     pub status_note: Option<String>,
     /// Whether this grabbed file is selected to start (defaults to `true`).
     pub selected: bool,
+    /// RFC 3339 UTC timestamp when this download was added.
+    pub created_at: String,
+    /// RFC 3339 UTC timestamp when this download was last updated.
+    pub updated_at: String,
 }
 
 /// Human-readable status pill label for a [`DownloadState`].
@@ -302,10 +306,77 @@ pub struct PackageView {
     pub custom_dest_dir: bool,
     /// Category label auto-applied at staging time (e.g. `Compressed`), if any.
     pub category_label: Option<String>,
+    /// RFC 3339 UTC timestamp when this package was created.
+    pub created_at: String,
+    /// RFC 3339 UTC timestamp when this package was last updated.
+    pub updated_at: String,
     pub downloads: Vec<DownloadView>,
 }
 
+/// Extracts a clean lowercase hostname from a URL (stripping a leading `www.`).
+pub fn extract_source_host(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let stripped = host.strip_prefix("www.").unwrap_or(&host);
+    (!stripped.is_empty()).then(|| stripped.to_string())
+}
+
+/// Formats an RFC 3339 timestamp into local `YYYY-MM-DD HH:MM`.
+pub fn format_local_timestamp(rfc3339: &str) -> Option<String> {
+    let trimmed = rfc3339.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = chrono::DateTime::parse_from_rfc3339(trimmed).ok()?;
+    Some(
+        parsed
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
+    )
+}
+
 impl PackageView {
+    /// Returns the distinct source host label across the package's downloads.
+    pub fn source_host(&self) -> Option<String> {
+        let mut hosts: Vec<String> = Vec::new();
+        for download in &self.downloads {
+            if let Some(host) = extract_source_host(&download.url) {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+        }
+        match hosts.len() {
+            0 => None,
+            1 => Some(hosts.remove(0)),
+            n => Some(format!("{} +{}", hosts[0], n - 1)),
+        }
+    }
+
+    /// Returns the latest raw RFC 3339 completion/update timestamp for sorting.
+    pub fn sort_timestamp(&self) -> &str {
+        if self.all_completed() {
+            self.downloads
+                .iter()
+                .map(|d| d.updated_at.as_str())
+                .filter(|s| !s.is_empty())
+                .max()
+                .unwrap_or(self.updated_at.as_str())
+        } else {
+            self.created_at.as_str()
+        }
+    }
+
+    /// Formats the package's display timestamp (completion time when completed, else created time).
+    pub fn display_timestamp(&self) -> Option<String> {
+        format_local_timestamp(self.sort_timestamp())
+            .or_else(|| format_local_timestamp(&self.updated_at))
+            .or_else(|| format_local_timestamp(&self.created_at))
+    }
     /// Sum of known file sizes.
     pub fn total_bytes(&self) -> u64 {
         self.downloads.iter().filter_map(|d| d.total_bytes).sum()
@@ -732,6 +803,8 @@ mod tests {
                 extraction_note: None,
                 custom_dest_dir: false,
                 category_label: None,
+                created_at: "2026-12-21T12:00:00Z".into(),
+                updated_at: "2026-12-21T12:05:00Z".into(),
                 downloads: vec![DownloadView {
                     id: DownloadId(1),
                     package_id: PackageId(1),
@@ -750,6 +823,8 @@ mod tests {
                     available_presets: Vec::new(),
                     status_note: None,
                     selected: true,
+                    created_at: "2026-12-21T12:00:00Z".into(),
+                    updated_at: "2026-12-21T12:05:00Z".into(),
                 }],
             }],
             ..UiSnapshot::default()
@@ -758,5 +833,34 @@ mod tests {
         assert_eq!(snapshot.completed_count(), 0);
         assert_eq!(snapshot.packages[0].progress_fraction(), 0.25);
         assert_eq!(snapshot.packages[0].downloads[0].eta_seconds(), Some(7));
+        assert_eq!(
+            snapshot.packages[0].source_host().as_deref(),
+            Some("example.test")
+        );
+    }
+
+    #[test]
+    fn extracts_source_host_and_formats_rfc3339_timestamps() {
+        assert_eq!(
+            extract_source_host("https://www.GitHub.com/Crvzs/ObserverDL/releases"),
+            Some("github.com".to_string())
+        );
+        assert_eq!(
+            extract_source_host("https://pixeldrain.com/u/abc123"),
+            Some("pixeldrain.com".to_string())
+        );
+        assert_eq!(
+            extract_source_host("https://mega.nz/file/abc#key"),
+            Some("mega.nz".to_string())
+        );
+        assert_eq!(extract_source_host("not-a-url"), None);
+        assert_eq!(extract_source_host(""), None);
+
+        let formatted = format_local_timestamp("2026-12-21T12:34:56Z").unwrap();
+        assert_eq!(formatted.len(), 16);
+        assert!(formatted.starts_with("2026-12-2"));
+        assert!(formatted.contains(':'));
+        assert_eq!(format_local_timestamp("invalid"), None);
+        assert_eq!(format_local_timestamp(""), None);
     }
 }

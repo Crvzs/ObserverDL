@@ -4,6 +4,7 @@
 //! the desktop app so both sides speak the exact same framing, schema, pipe
 //! naming, and registry format.
 
+pub mod autostart;
 pub mod client;
 pub mod pipe;
 pub mod protocol;

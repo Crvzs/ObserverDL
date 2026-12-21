@@ -114,6 +114,15 @@ impl HttpSegmentedBackend {
             host_caps: Arc::new(HostConnectionCaps::new()),
         }
     }
+
+    /// Runs a quick metadata/auth probe for a browser-caught URL using the backend's HTTP client.
+    pub async fn probe_for_catch(
+        &self,
+        url: &str,
+        ephemeral_headers: Option<&observerdl_core::model::EphemeralRequestHeaders>,
+    ) -> Result<ProbeResult, TransferError> {
+        probe_url(&self.client, url, ephemeral_headers).await
+    }
 }
 
 impl Default for HttpSegmentedBackend {

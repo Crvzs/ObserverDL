@@ -194,6 +194,12 @@ pub struct Settings {
     pub auto_check_updates: bool,
     /// Whether to watch the system clipboard for URLs (disabled by default for privacy).
     pub clipboard_watch: bool,
+    /// Whether closing the main window hides ObserverDL to the system tray (default on).
+    pub minimize_to_tray_on_close: bool,
+    /// Whether to launch ObserverDL minimized on Windows startup via HKCU Run (default off).
+    pub launch_on_startup: bool,
+    /// Whether to show a confirmation dialog for browser-caught downloads before starting.
+    pub confirm_browser_downloads: bool,
     /// Whether to automatically extract supported archive downloads.
     pub auto_extract_archives: bool,
     /// Whether to remove archive files after successful extraction.
@@ -217,6 +223,9 @@ impl Default for Settings {
             category_folders,
             auto_check_updates: false,
             clipboard_watch: false,
+            minimize_to_tray_on_close: true,
+            launch_on_startup: false,
+            confirm_browser_downloads: true,
             auto_extract_archives: true,
             delete_archives_after_extract: false,
             proxy_pool_apply_to_http: false,
@@ -254,6 +263,12 @@ struct SettingsRaw {
     auto_check_updates: bool,
     #[serde(default)]
     clipboard_watch: bool,
+    #[serde(default = "default_true")]
+    minimize_to_tray_on_close: bool,
+    #[serde(default)]
+    launch_on_startup: bool,
+    #[serde(default = "default_true")]
+    confirm_browser_downloads: bool,
     #[serde(default = "default_true")]
     auto_extract_archives: bool,
     #[serde(default)]
@@ -301,6 +316,9 @@ impl<'de> Deserialize<'de> for Settings {
             category_folders,
             auto_check_updates: raw.auto_check_updates,
             clipboard_watch: raw.clipboard_watch,
+            minimize_to_tray_on_close: raw.minimize_to_tray_on_close,
+            launch_on_startup: raw.launch_on_startup,
+            confirm_browser_downloads: raw.confirm_browser_downloads,
             auto_extract_archives: raw.auto_extract_archives,
             delete_archives_after_extract: raw.delete_archives_after_extract,
             proxy_pool_apply_to_http: raw.proxy_pool_apply_to_http,
@@ -508,6 +526,8 @@ mod tests {
         let second = Settings {
             max_connections_per_file: 4,
             clipboard_watch: true,
+            minimize_to_tray_on_close: false,
+            launch_on_startup: true,
             ..Settings::default()
         };
         second.save_atomic(&path).unwrap();
@@ -531,10 +551,38 @@ mod tests {
         assert_eq!(loaded.min_split_bytes, 1_048_576);
         assert!(loaded.auto_extract_archives);
         assert!(loaded.auto_sort_by_category);
+        assert!(loaded.minimize_to_tray_on_close);
+        assert!(!loaded.launch_on_startup);
+        assert!(loaded.confirm_browser_downloads);
         assert_eq!(
             loaded.category_folders,
             CategoryFolders::for_base_dir(&loaded.default_download_dir)
         );
+    }
+
+    #[test]
+    fn test_confirm_browser_downloads_defaults_true_and_round_trips() {
+        let defaults = Settings::default();
+        assert!(defaults.confirm_browser_downloads);
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        // Older JSON without the field backfills `true`.
+        std::fs::write(&path, r#"{"max_connections_per_file": 6}"#).unwrap();
+        let (legacy, warning) = Settings::load(&path);
+        assert!(warning.is_none());
+        assert!(legacy.confirm_browser_downloads);
+
+        // Explicit `false` persists and reloads cleanly.
+        let disabled = Settings {
+            confirm_browser_downloads: false,
+            ..Settings::default()
+        };
+        disabled.save_atomic(&path).unwrap();
+        let (reloaded, warning) = Settings::load(&path);
+        assert!(warning.is_none());
+        assert!(!reloaded.confirm_browser_downloads);
     }
 
     fn category_settings(base: &Path) -> Settings {

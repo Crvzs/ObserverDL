@@ -451,3 +451,230 @@ async fn oversized_and_invalid_frames_are_rejected_cleanly_over_pipe() {
 
     handle.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_download_dialog_confirm_renames_and_uses_custom_folder_without_persisting_cookie() {
+    use std::sync::{Arc, Mutex};
+    use observerdl_app::catch_dialog::CatchDialogRequest;
+
+    let payload = vec![0xA5u8; 64 * 1024];
+    let cookie = "session=dialog-confirm-cookie-42";
+    let server = MockHttpServer::start(MockServerConfig {
+        body: payload.clone(),
+        support_ranges: true,
+        require_cookie: Some(cookie.to_string()),
+        ..Default::default()
+    })
+    .await;
+
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("app-data");
+    let default_dir = dir.path().join("default-downloads");
+    let custom_dir = dir.path().join("custom-folder");
+    std::fs::create_dir_all(&default_dir).unwrap();
+    std::fs::create_dir_all(&custom_dir).unwrap();
+
+    let captured: Arc<Mutex<Vec<CatchDialogRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_for_launcher = captured.clone();
+    let custom_dir_for_launcher = custom_dir.clone();
+    let launcher = Arc::new(move |req: CatchDialogRequest, tx: tokio::sync::mpsc::UnboundedSender<UiCommand>| {
+        captured_for_launcher.lock().unwrap().push(req.clone());
+        // Simulate user renaming without typing the extension; coordinator must preserve `.mp4`.
+        let _ = tx.send(UiCommand::ConfirmBrowserCatch {
+            download_id: req.download_id,
+            filename: "renamed_clip".to_string(),
+            dest_dir: custom_dir_for_launcher.clone(),
+            custom_dest_dir: true,
+            auto_extract: false,
+        });
+    });
+
+    let paths = AppPaths::from_data_dir(data_dir.clone());
+    let pipe_name = unique_pipe_name();
+    let config = CoordinatorConfig::new(paths.clone())
+        .with_system_toasts(false)
+        .with_bridge_pipe_name(&pipe_name)
+        .with_catch_dialog_launcher(launcher);
+    let mut handle = CoordinatorHandle::start(config).expect("start coordinator with dialog");
+    configure_downloads(&mut handle, &default_dir).await;
+
+    let host_exe = Path::new(r"C:\ObserverDL\observerdl-native-host.exe");
+    let request = BridgeRequest::CatchDownload {
+        url: server.url("/clip.mp4"),
+        filename: None,
+        referer: Some("https://videos.test/".into()),
+        user_agent: Some("BridgeDialogTest/1.0".into()),
+        cookie: Some(cookie.into()),
+    };
+    let response = deliver_request(&pipe_name, request, host_exe, false).await;
+    assert!(
+        matches!(
+            &response,
+            BridgeResponse::Accepted {
+                mode,
+                download_id: Some(_),
+                ..
+            } if mode == "catch"
+        ),
+        "expected Accepted catch, got {response:?}"
+    );
+
+    let completed = wait_for(&mut handle, "dialog-confirmed download completed", |snapshot| {
+        snapshot.completed_count() == 1
+    })
+    .await;
+
+    let dialogs = captured.lock().unwrap();
+    assert_eq!(dialogs.len(), 1);
+    assert_eq!(dialogs[0].filename, "clip.mp4");
+    assert_eq!(dialogs[0].total_bytes, Some(payload.len() as u64));
+    assert_eq!(dialogs[0].category_label.as_deref(), Some("Videos"));
+
+    let saved_path = custom_dir.join("renamed_clip.mp4");
+    assert_eq!(std::fs::read(&saved_path).unwrap(), payload);
+    assert!(!default_dir.join("clip.mp4").exists());
+
+    assert!(!snapshot_contains_secret(&completed, cookie));
+    let hits = directory_contains_secret(&data_dir, "dialog-confirm-cookie-42");
+    assert!(hits.is_empty(), "cookie leaked into persisted files: {hits:?}");
+
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_download_dialog_cancel_removes_staged_item_and_wipes_cookie() {
+    use std::sync::{Arc, Mutex};
+    use observerdl_app::catch_dialog::CatchDialogRequest;
+
+    let cookie = "session=dialog-cancel-cookie-99";
+    let server = MockHttpServer::start(MockServerConfig {
+        body: b"do not download me".to_vec(),
+        support_ranges: true,
+        require_cookie: Some(cookie.to_string()),
+        ..Default::default()
+    })
+    .await;
+
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("app-data");
+    let out_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let cancelled_once = Arc::new(Mutex::new(false));
+    let flag = cancelled_once.clone();
+    let launcher = Arc::new(move |req: CatchDialogRequest, tx: tokio::sync::mpsc::UnboundedSender<UiCommand>| {
+        *flag.lock().unwrap() = true;
+        let _ = tx.send(UiCommand::CancelBrowserCatch(req.download_id));
+    });
+
+    let paths = AppPaths::from_data_dir(data_dir.clone());
+    let pipe_name = unique_pipe_name();
+    let config = CoordinatorConfig::new(paths.clone())
+        .with_system_toasts(false)
+        .with_bridge_pipe_name(&pipe_name)
+        .with_catch_dialog_launcher(launcher);
+    let mut handle = CoordinatorHandle::start(config).expect("start coordinator with dialog");
+    configure_downloads(&mut handle, &out_dir).await;
+
+    let host_exe = Path::new(r"C:\ObserverDL\observerdl-native-host.exe");
+    let request = BridgeRequest::CatchDownload {
+        url: server.url("/skip.zip"),
+        filename: Some("skip.zip".into()),
+        referer: None,
+        user_agent: None,
+        cookie: Some(cookie.into()),
+    };
+    let response = deliver_request(&pipe_name, request, host_exe, false).await;
+    assert!(
+        matches!(
+            &response,
+            BridgeResponse::Accepted {
+                mode,
+                download_id: Some(_),
+                ..
+            } if mode == "catch"
+        ),
+        "expected Accepted catch, got {response:?}"
+    );
+
+    let snapshot = wait_for(&mut handle, "cancelled catch removed", |snapshot| {
+        snapshot.packages.is_empty()
+            && snapshot
+                .log
+                .iter()
+                .any(|entry| entry.message.contains("Cancelled browser download"))
+    })
+    .await;
+    assert!(*cancelled_once.lock().unwrap());
+    assert!(snapshot.packages.is_empty());
+    assert!(!out_dir.join("skip.zip").exists());
+    assert!(!snapshot_contains_secret(&snapshot, cookie));
+    let hits = directory_contains_secret(&data_dir, "dialog-cancel-cookie-99");
+    assert!(hits.is_empty(), "cookie leaked into persisted files: {hits:?}");
+
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_download_dialog_still_bypasses_401_without_opening_dialog() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use observerdl_app::catch_dialog::CatchDialogRequest;
+
+    let cookie = "session=dialog-401-cookie-77";
+    let server = MockHttpServer::start(MockServerConfig {
+        body: b"secret".to_vec(),
+        support_ranges: true,
+        require_cookie: Some("required=other".to_string()),
+        ..Default::default()
+    })
+    .await;
+
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("app-data");
+    let out_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let opened = Arc::new(AtomicBool::new(false));
+    let opened_flag = opened.clone();
+    let launcher = Arc::new(move |_req: CatchDialogRequest, _tx: tokio::sync::mpsc::UnboundedSender<UiCommand>| {
+        opened_flag.store(true, Ordering::SeqCst);
+    });
+
+    let paths = AppPaths::from_data_dir(data_dir.clone());
+    let pipe_name = unique_pipe_name();
+    let config = CoordinatorConfig::new(paths.clone())
+        .with_system_toasts(false)
+        .with_bridge_pipe_name(&pipe_name)
+        .with_catch_dialog_launcher(launcher);
+    let mut handle = CoordinatorHandle::start(config).expect("start coordinator with dialog");
+    configure_downloads(&mut handle, &out_dir).await;
+
+    let url = server.url("/locked.zip");
+    let host_exe = Path::new(r"C:\ObserverDL\observerdl-native-host.exe");
+    let request = BridgeRequest::CatchDownload {
+        url: url.clone(),
+        filename: Some("locked.zip".into()),
+        referer: None,
+        user_agent: None,
+        cookie: Some(cookie.into()),
+    };
+    let response = deliver_request(&pipe_name, request, host_exe, false).await;
+    match response {
+        BridgeResponse::BypassRequired {
+            url: returned_url,
+            reason,
+            ..
+        } => {
+            assert_eq!(returned_url, url);
+            assert!(reason.contains("401"), "unexpected reason: {reason}");
+        }
+        other => panic!("expected BypassRequired, got {other:?}"),
+    }
+
+    assert!(!opened.load(Ordering::SeqCst), "dialog must not open on 401 bypass");
+    let hits = directory_contains_secret(&data_dir, "dialog-401-cookie-77");
+    assert!(hits.is_empty(), "cookie leaked into persisted files: {hits:?}");
+
+    handle.shutdown();
+}

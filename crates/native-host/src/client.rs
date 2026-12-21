@@ -33,7 +33,7 @@ pub fn autolaunch_argument(request: &BridgeRequest) -> Option<&'static str> {
     match request {
         BridgeRequest::CatchDownload { .. } => Some("--start-minimized"),
         BridgeRequest::GrabLinks { .. } => Some("--focus-grabber"),
-        BridgeRequest::Ping => None,
+        BridgeRequest::Ping | BridgeRequest::FocusWindow => None,
     }
 }
 

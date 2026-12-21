@@ -9,7 +9,7 @@
 //! embedded Lua resolvers load offline, update checks only run when the user
 //! explicitly clicks "Check for Updates", and clipboard watching defaults off.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -29,6 +29,7 @@ use observerdl_core::sanitize::{
     unique_path,
 };
 use observerdl_core::settings::{CategoryKind, Settings};
+use observerdl_native_host::autostart;
 use observerdl_native_host::pipe as bridge_pipe;
 use observerdl_native_host::protocol::{self as bridge_protocol, BridgeRequest, BridgeResponse};
 use observerdl_native_host::registration::{
@@ -56,6 +57,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::catch_dialog::{CatchDialogLauncher, CatchDialogRequest};
 use crate::linkgrabber::{
     classify_url, derive_initial_filename, resolve_hoster, stage_direct, stage_failure, LinkClass,
     StagedPackage,
@@ -156,6 +158,16 @@ pub enum UiCommand {
     UnregisterBrowserHost,
     /// Dismiss in-app toasts.
     ClearToasts,
+    /// User confirmed the browser-catch dialog with chosen filename, folder, and auto-extract.
+    ConfirmBrowserCatch {
+        download_id: DownloadId,
+        filename: String,
+        dest_dir: PathBuf,
+        custom_dest_dir: bool,
+        auto_extract: bool,
+    },
+    /// User cancelled or closed the browser-catch confirmation dialog.
+    CancelBrowserCatch(DownloadId),
     /// Cancel active transfers, flush checkpoints, and exit the actor.
     Shutdown,
 }
@@ -186,6 +198,14 @@ enum InternalEvent {
         request: BridgeRequest,
         reply: oneshot::Sender<BridgeResponse>,
     },
+    BrowserCatchProbed {
+        url: String,
+        requested_filename: String,
+        has_explicit_filename: bool,
+        ephemeral_headers: Option<EphemeralRequestHeaders>,
+        probe_result: Result<observerdl_engine::http::probe::ProbeResult, TransferError>,
+        reply: oneshot::Sender<BridgeResponse>,
+    },
     CatchDeadline(DownloadId),
 }
 
@@ -208,6 +228,10 @@ pub struct CoordinatorConfig {
     pub resolver_host_rewrites: BTreeMap<String, String>,
     /// Named pipe for the browser bridge; `None` disables it (tests/screenshots default off).
     pub bridge_pipe_name: Option<String>,
+    /// Syncs `Settings::launch_on_startup` with `HKCU\...\Run` (enabled only in live GUI).
+    pub sync_autostart_registry: bool,
+    /// Optional confirmation dialog launcher for browser-caught downloads (`None` auto-starts).
+    pub catch_dialog_launcher: Option<CatchDialogLauncher>,
 }
 
 impl CoordinatorConfig {
@@ -222,6 +246,8 @@ impl CoordinatorConfig {
             tool_url_rewrites: BTreeMap::new(),
             resolver_host_rewrites: BTreeMap::new(),
             bridge_pipe_name: None,
+            sync_autostart_registry: false,
+            catch_dialog_launcher: None,
         }
     }
 
@@ -248,6 +274,24 @@ impl CoordinatorConfig {
         self.bridge_pipe_name = enabled.then(bridge_pipe::default_pipe_name);
         self
     }
+
+    /// Enables or disables syncing `launch_on_startup` with `HKCU\...\Run`.
+    pub fn with_autostart_sync(mut self, enabled: bool) -> Self {
+        self.sync_autostart_registry = enabled;
+        self
+    }
+
+    /// Enables or disables the native confirmation popup for browser-caught downloads.
+    pub fn with_catch_dialog(mut self, enabled: bool) -> Self {
+        self.catch_dialog_launcher = enabled.then(|| Arc::new(crate::catch_dialog::open_dialog) as CatchDialogLauncher);
+        self
+    }
+
+    /// Supplies a custom confirmation dialog launcher (used by headless integration tests).
+    pub fn with_catch_dialog_launcher(mut self, launcher: CatchDialogLauncher) -> Self {
+        self.catch_dialog_launcher = Some(launcher);
+        self
+    }
 }
 
 /// Owner handle for the coordinator thread.
@@ -258,16 +302,23 @@ pub struct CoordinatorHandle {
     join: Option<std::thread::JoinHandle<()>>,
     shutdown_sent: bool,
     focus_grabber: Arc<AtomicBool>,
+    focus_window: Arc<AtomicBool>,
+    shutdown_complete: Arc<AtomicBool>,
 }
 
 impl CoordinatorHandle {
     /// Starts the coordinator on a dedicated runtime thread and waits for initial state.
     pub fn start(config: CoordinatorConfig) -> anyhow::Result<Self> {
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let commands_for_thread = commands_tx.clone();
         let (snapshots_tx, mut snapshots_rx) = mpsc::unbounded_channel();
         let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let focus_grabber = Arc::new(AtomicBool::new(false));
         let focus_for_thread = focus_grabber.clone();
+        let focus_window = Arc::new(AtomicBool::new(false));
+        let focus_window_for_thread = focus_window.clone();
+        let shutdown_complete = Arc::new(AtomicBool::new(false));
+        let shutdown_complete_for_thread = shutdown_complete.clone();
 
         let join = std::thread::Builder::new()
             .name("observerdl-coordinator".to_string())
@@ -280,20 +331,25 @@ impl CoordinatorHandle {
                     Ok(rt) => rt,
                     Err(err) => {
                         let _ = init_tx.send(Err(format!("failed to start tokio runtime: {err}")));
+                        shutdown_complete_for_thread.store(true, Ordering::SeqCst);
                         return;
                     }
                 };
+                let shutdown_complete_async = shutdown_complete_for_thread.clone();
                 runtime.block_on(async move {
                     let (internal_tx, internal_rx) = mpsc::unbounded_channel();
                     let mut coordinator = match Coordinator::new(
                         config,
+                        commands_for_thread,
                         snapshots_tx.clone(),
                         internal_tx,
                         focus_for_thread,
+                        focus_window_for_thread,
                     ) {
                         Ok(coordinator) => coordinator,
                         Err(err) => {
                             let _ = init_tx.send(Err(format!("{err:#}")));
+                            shutdown_complete_async.store(true, Ordering::SeqCst);
                             return;
                         }
                     };
@@ -301,6 +357,7 @@ impl CoordinatorHandle {
                     let _ = init_tx.send(Ok(()));
                     coordinator.run(commands_rx, internal_rx).await;
                 });
+                shutdown_complete_for_thread.store(true, Ordering::SeqCst);
             })
             .map_err(|err| anyhow::anyhow!("failed to spawn coordinator thread: {err}"))?;
 
@@ -325,12 +382,29 @@ impl CoordinatorHandle {
             join: Some(join),
             shutdown_sent: false,
             focus_grabber,
+            focus_window,
+            shutdown_complete,
         })
+    }
+
+    /// Clones the command sender so the dedicated tray thread can control transfers directly.
+    pub fn command_sender(&self) -> UnboundedSender<UiCommand> {
+        self.commands.clone()
+    }
+
+    /// Flag set to `true` once the coordinator thread finishes flushing SQLite on shutdown.
+    pub fn shutdown_complete_flag(&self) -> Arc<AtomicBool> {
+        self.shutdown_complete.clone()
     }
 
     /// Returns `true` once when a bridge `GrabLinks` request asked the UI to raise on Grabber.
     pub fn take_focus_grabber_request(&self) -> bool {
         self.focus_grabber.swap(false, Ordering::SeqCst)
+    }
+
+    /// Returns `true` once when a single-instance launch asked to raise the main window.
+    pub fn take_focus_window_request(&self) -> bool {
+        self.focus_window.swap(false, Ordering::SeqCst)
     }
 
     /// Sends a command to the actor. Returns `false` if the coordinator has stopped.
@@ -457,7 +531,9 @@ struct Coordinator {
     active: HashMap<DownloadId, ActiveTask>,
     removed_part_paths: HashMap<DownloadId, PathBuf>,
     pending_catches: HashMap<DownloadId, PendingCatch>,
+    pending_confirm_catches: HashSet<DownloadId>,
     focus_grabber: Arc<AtomicBool>,
+    focus_window: Arc<AtomicBool>,
     registration_options: RegistrationOptions,
     browser_host_status: RegistrationStatus,
     browser_host_note: Option<String>,
@@ -465,6 +541,7 @@ struct Coordinator {
     installing_tools: bool,
     log: Vec<LogEntry>,
     toasts: Vec<ToastMessage>,
+    commands_tx: UnboundedSender<UiCommand>,
     internal_tx: UnboundedSender<InternalEvent>,
     snapshot_tx: UnboundedSender<UiSnapshot>,
 }
@@ -498,9 +575,11 @@ fn resolve_signing_key(config_key: Option<VerifyingKey>) -> Option<VerifyingKey>
 impl Coordinator {
     fn new(
         config: CoordinatorConfig,
+        commands_tx: UnboundedSender<UiCommand>,
         snapshot_tx: UnboundedSender<UiSnapshot>,
         internal_tx: UnboundedSender<InternalEvent>,
         focus_grabber: Arc<AtomicBool>,
+        focus_window: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
         std::fs::create_dir_all(to_windows_long_path(&config.paths.config_dir()))?;
         std::fs::create_dir_all(to_windows_long_path(&config.paths.data_dir()))?;
@@ -509,7 +588,13 @@ impl Coordinator {
         let recovered = db.recover_interrupted_downloads().unwrap_or(0);
 
         // Persisted privacy defaults are honored; untouched installs stay opt-in.
-        let (settings_loaded, warn) = Settings::load(&config.paths.settings_path());
+        let (mut settings_loaded, warn) = Settings::load(&config.paths.settings_path());
+        if config.sync_autostart_registry {
+            let registry_enabled = autostart::is_launch_on_startup_enabled();
+            if settings_loaded.launch_on_startup != registry_enabled {
+                settings_loaded.launch_on_startup = registry_enabled;
+            }
+        }
 
         let signing_key = resolve_signing_key(config.verifying_key);
         let sandbox_config = SandboxConfig {
@@ -570,7 +655,9 @@ impl Coordinator {
             active: HashMap::new(),
             removed_part_paths: HashMap::new(),
             pending_catches: HashMap::new(),
+            pending_confirm_catches: HashSet::new(),
             focus_grabber,
+            focus_window,
             registration_options,
             browser_host_status,
             browser_host_note: None,
@@ -578,6 +665,7 @@ impl Coordinator {
             installing_tools: false,
             log: Vec::new(),
             toasts: Vec::new(),
+            commands_tx,
             internal_tx,
             snapshot_tx,
         };
@@ -674,7 +762,7 @@ impl Coordinator {
             self.toasts.drain(0..excess);
         }
         if self.config.enable_system_toasts {
-            crate::tray::show_toast(&title, &body);
+            crate::tray::show_toast(&title, &body, target_view);
         }
     }
 
@@ -794,6 +882,8 @@ impl Coordinator {
                     available_presets: meta.available_presets,
                     status_note: meta.status_note,
                     selected: meta.selected,
+                    created_at: record.created_at,
+                    updated_at: record.updated_at,
                 });
             }
 
@@ -822,6 +912,8 @@ impl Coordinator {
                 extraction_note,
                 custom_dest_dir,
                 category_label,
+                created_at: pkg.created_at,
+                updated_at: pkg.updated_at,
                 downloads,
             });
         }
@@ -849,7 +941,21 @@ impl Coordinator {
 
     fn emit(&mut self) {
         let snapshot = self.build_snapshot();
+        if self.config.enable_system_toasts {
+            let active_files = snapshot
+                .packages
+                .iter()
+                .flat_map(|p| p.downloads.iter())
+                .filter(|d| d.is_active())
+                .count();
+            crate::tray::update_tray_status(
+                snapshot.engine_state,
+                snapshot.aggregate_speed_bps,
+                active_files,
+            );
+        }
         let _ = self.snapshot_tx.send(snapshot);
+        crate::tray::request_repaint_if_visible();
     }
 
     async fn run(
@@ -878,6 +984,13 @@ impl Coordinator {
                             }
                             self.cancel_all();
                             self.wait_for_active_shutdown(&mut internal_rx).await;
+                            self.cleanup_pending_confirm_catches();
+                            for meta in self.download_meta.values_mut() {
+                                if let Some(headers) = meta.ephemeral_headers.as_mut() {
+                                    headers.wipe();
+                                }
+                                meta.ephemeral_headers = None;
+                            }
                             shutdown = true;
                         }
                         Some(other) => {
@@ -1103,10 +1216,11 @@ impl Coordinator {
                                 LogLevel::Error,
                                 format!("Download failed for {filename}: authentication required (HTTP {status})"),
                             );
-                            self.toast(
+                            self.toast_with_target(
                                 "Download failed",
                                 format!("{filename}: authentication required (HTTP {status})"),
                                 true,
+                                Some(View::Downloads),
                             );
                         }
                     }
@@ -1163,7 +1277,12 @@ impl Coordinator {
                                     LogLevel::Error,
                                     format!("Download failed for {filename}: {hint}"),
                                 );
-                                self.toast("Download failed", format!("{filename}: {hint}"), true);
+                                self.toast_with_target(
+                                    "Download failed",
+                                    format!("{filename}: {hint}"),
+                                    true,
+                                    Some(View::Downloads),
+                                );
                             }
                         }
                     }
@@ -1179,12 +1298,34 @@ impl Coordinator {
                             LogLevel::Error,
                             format!("Download failed for {filename}: {err}"),
                         );
-                        self.toast("Download failed", format!("{filename}: {err}"), true);
+                        self.toast_with_target(
+                            "Download failed",
+                            format!("{filename}: {err}"),
+                            true,
+                            Some(View::Downloads),
+                        );
                     }
                 }
             }
             InternalEvent::BridgeRequest { mut request, reply } => {
                 self.handle_bridge_request(&mut request, reply).await;
+            }
+            InternalEvent::BrowserCatchProbed {
+                url,
+                requested_filename,
+                has_explicit_filename,
+                ephemeral_headers,
+                probe_result,
+                reply,
+            } => {
+                self.handle_browser_catch_probed(
+                    url,
+                    requested_filename,
+                    has_explicit_filename,
+                    ephemeral_headers,
+                    probe_result,
+                    reply,
+                );
             }
             InternalEvent::CatchDeadline(download_id) => {
                 self.settle_catch_accepted(download_id);
@@ -1437,6 +1578,307 @@ impl Coordinator {
         }
     }
 
+    fn handle_browser_catch_probed(
+        &mut self,
+        url: String,
+        requested_filename: String,
+        has_explicit_filename: bool,
+        mut ephemeral_headers: Option<EphemeralRequestHeaders>,
+        probe_result: Result<observerdl_engine::http::probe::ProbeResult, TransferError>,
+        reply: oneshot::Sender<BridgeResponse>,
+    ) {
+        match &probe_result {
+            Err(TransferError::AuthRequired { status }) => {
+                if let Some(headers) = ephemeral_headers.as_mut() {
+                    headers.wipe();
+                }
+                let reason = format!("authentication required (HTTP {status})");
+                self.log(
+                    LogLevel::Info,
+                    format!("Handing catch back to browser authentication: {reason}"),
+                );
+                let _ = reply.send(BridgeResponse::bypass_required(url, reason));
+                return;
+            }
+            Err(TransferError::LoginPageDetected) => {
+                if let Some(headers) = ephemeral_headers.as_mut() {
+                    headers.wipe();
+                }
+                let reason = "authentication login page detected";
+                self.log(
+                    LogLevel::Info,
+                    format!("Handing catch back to browser authentication: {reason}"),
+                );
+                let _ = reply.send(BridgeResponse::bypass_required(url, reason));
+                return;
+            }
+            _ => {}
+        }
+
+        let (resolved_filename, total_bytes) = match probe_result {
+            Ok(probe) => {
+                let name = if !has_explicit_filename && !probe.filename.is_empty() {
+                    let sanitized = sanitize_filename(&probe.filename);
+                    if sanitized.is_empty() {
+                        requested_filename
+                    } else {
+                        sanitized
+                    }
+                } else if split_filename_extension(&requested_filename).1.is_none() {
+                    if let (_, Some(ext)) = split_filename_extension(&probe.filename) {
+                        sanitize_filename(&format!("{requested_filename}{ext}"))
+                    } else {
+                        requested_filename
+                    }
+                } else {
+                    requested_filename
+                };
+                (name, probe.total_bytes)
+            }
+            Err(_) => (requested_filename, None),
+        };
+        let resolved_filename = if resolved_filename.is_empty() {
+            "download".to_string()
+        } else {
+            resolved_filename
+        };
+
+        let (category_label, dest_dir) =
+            self.settings.resolve_download_dir(&resolved_filename, false);
+        let package_id = match self.db.create_package(&NewPackage {
+            name: resolved_filename.clone(),
+            dest_dir: dest_dir.clone(),
+            auto_extract: self.settings.auto_extract_archives,
+        }) {
+            Ok(id) => id,
+            Err(err) => {
+                if let Some(headers) = ephemeral_headers.as_mut() {
+                    headers.wipe();
+                }
+                self.log(
+                    LogLevel::Error,
+                    format!("Failed to stage browser catch \"{resolved_filename}\": {err}"),
+                );
+                let _ = reply.send(BridgeResponse::rejected(
+                    "ObserverDL could not create a download package",
+                ));
+                return;
+            }
+        };
+        self.package_meta.insert(
+            package_id,
+            PackageMeta {
+                source: Some(SourceKind::Direct),
+                badge: Some(Badge::Online),
+                extraction_note: None,
+                custom_dest_dir: false,
+                category_label: category_label.map(ToString::to_string),
+            },
+        );
+        let record = NewDownload {
+            package_id,
+            url: url.clone(),
+            filename: resolved_filename.clone(),
+            backend: BackendKind::HttpSegmented,
+            state: DownloadState::Grabbed,
+            total_bytes,
+        };
+        let download_id = match self.db.add_download(&record) {
+            Ok(id) => id,
+            Err(err) => {
+                if let Some(headers) = ephemeral_headers.as_mut() {
+                    headers.wipe();
+                }
+                let _ = self.db.delete_package(package_id);
+                self.package_meta.remove(&package_id);
+                self.log(
+                    LogLevel::Error,
+                    format!("Failed to stage browser catch \"{resolved_filename}\": {err}"),
+                );
+                let _ = reply.send(BridgeResponse::rejected(
+                    "ObserverDL could not create a download item",
+                ));
+                return;
+            }
+        };
+        self.download_meta.insert(
+            download_id,
+            DownloadMeta {
+                source: SourceKind::Direct,
+                badge: Badge::Online,
+                preset: YtDlpPreset::Best,
+                available_presets: Vec::new(),
+                status_note: None,
+                ephemeral_headers,
+                has_explicit_filename: true,
+                override_backend: None,
+                tried_ytdlp_fallback: false,
+                selected: true,
+            },
+        );
+        self.pending_confirm_catches.insert(download_id);
+        // Reply immediately so the browser cancels its native download well before the 15s pipe timeout.
+        let _ = reply.send(BridgeResponse::accepted_catch(download_id.0));
+        self.log(
+            LogLevel::Info,
+            format!("Awaiting confirmation for browser download: {resolved_filename}"),
+        );
+
+        let source_host = crate::snapshot::extract_source_host(&url)
+            .unwrap_or_else(|| "browser".to_string());
+        let dialog_req = CatchDialogRequest {
+            download_id,
+            url,
+            source_host,
+            filename: resolved_filename,
+            total_bytes,
+            default_dest_dir: dest_dir,
+            category_label: category_label.map(ToString::to_string),
+            auto_extract: self.settings.auto_extract_archives,
+        };
+        if let Some(launcher) = self.config.catch_dialog_launcher.clone() {
+            launcher(dialog_req, self.commands_tx.clone());
+        } else {
+            self.cancel_browser_catch(download_id);
+        }
+    }
+
+    async fn confirm_browser_catch(
+        &mut self,
+        download_id: DownloadId,
+        filename: String,
+        dest_dir: PathBuf,
+        custom_dest_dir: bool,
+        auto_extract: bool,
+    ) {
+        self.pending_confirm_catches.remove(&download_id);
+        let Some(record) = self.db.get_download(download_id).ok().flatten() else {
+            self.wipe_ephemeral_headers(download_id);
+            return;
+        };
+        let Some(pkg) = self.db.get_package(record.package_id).ok().flatten() else {
+            self.wipe_ephemeral_headers(download_id);
+            return;
+        };
+        if record.state != DownloadState::Grabbed {
+            return;
+        }
+
+        let trimmed = filename.trim();
+        let mut final_filename = if trimmed.is_empty()
+            || trimmed
+                .chars()
+                .all(|ch| ch.is_whitespace() || matches!(ch, '.' | '/' | '\\'))
+        {
+            record.filename.clone()
+        } else {
+            let cleaned = sanitize_filename(trimmed);
+            if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.contains(['/', '\\']) {
+                record.filename.clone()
+            } else {
+                cleaned
+            }
+        };
+        if let (_, Some(old_ext)) = split_filename_extension(&record.filename) {
+            if split_filename_extension(&final_filename).1.is_none() {
+                final_filename.push_str(old_ext);
+            }
+        }
+
+        let (final_dest_dir, final_custom_dir, final_filename) =
+            match resolve_safe_child_path(&dest_dir, &final_filename) {
+                Ok(_) => (dest_dir, custom_dest_dir, final_filename),
+                Err(err) => {
+                    self.log(
+                        LogLevel::Warn,
+                        format!("Invalid destination for browser download #{download_id}: {err}"),
+                    );
+                    self.toast("Invalid download path", err.to_string(), true);
+                    (pkg.dest_dir.clone(), false, record.filename.clone())
+                }
+            };
+
+        let _ = self.db.update_download_metadata(
+            download_id,
+            None,
+            None,
+            None,
+            Some(&final_filename),
+        );
+        let _ = self.db.update_package_name(pkg.id, &final_filename);
+        let _ = self
+            .db
+            .update_package(pkg.id, &final_dest_dir, auto_extract);
+
+        let category_label = if final_custom_dir {
+            None
+        } else {
+            self.settings
+                .resolve_category(&final_filename, false)
+                .map(|k| k.label().to_string())
+        };
+        let pmeta = self.package_meta.entry(pkg.id).or_default();
+        pmeta.custom_dest_dir = final_custom_dir;
+        pmeta.category_label = category_label;
+
+        let dmeta = self
+            .download_meta
+            .entry(download_id)
+            .or_insert_with(|| default_download_meta(&record));
+        dmeta.has_explicit_filename = true;
+
+        self.log(
+            LogLevel::Info,
+            format!(
+                "Browser catch confirmed: {final_filename} -> {}",
+                final_dest_dir.display()
+            ),
+        );
+        self.start_download(download_id).await;
+    }
+
+    fn cancel_browser_catch(&mut self, download_id: DownloadId) {
+        self.pending_confirm_catches.remove(&download_id);
+        self.wipe_ephemeral_headers(download_id);
+        self.download_meta.remove(&download_id);
+        self.live.remove(&download_id);
+        self.pending_catches.remove(&download_id);
+        if let Ok(Some(record)) = self.db.get_download(download_id) {
+            if record.state == DownloadState::Grabbed {
+                let siblings = self
+                    .db
+                    .list_downloads_for_package(record.package_id)
+                    .unwrap_or_default();
+                if siblings.len() <= 1 {
+                    let _ = self.db.delete_package(record.package_id);
+                    self.package_meta.remove(&record.package_id);
+                } else {
+                    let _ = self.db.delete_download(download_id);
+                }
+            }
+        }
+        self.log(
+            LogLevel::Info,
+            format!("Cancelled browser download #{download_id}"),
+        );
+    }
+
+    fn cleanup_pending_confirm_catches(&mut self) {
+        let pending: Vec<DownloadId> = self.pending_confirm_catches.drain().collect();
+        for download_id in pending {
+            self.cancel_browser_catch(download_id);
+        }
+    }
+
+    fn wake_ui(&self, grabber: bool) {
+        if grabber {
+            self.focus_grabber.store(true, Ordering::SeqCst);
+        } else {
+            self.focus_window.store(true, Ordering::SeqCst);
+        }
+        crate::tray::show_and_focus_main_window();
+    }
+
     async fn handle_bridge_request(
         &mut self,
         request: &mut BridgeRequest,
@@ -1444,6 +1886,10 @@ impl Coordinator {
     ) {
         match request {
             BridgeRequest::Ping => {
+                let _ = reply.send(BridgeResponse::pong());
+            }
+            BridgeRequest::FocusWindow => {
+                self.wake_ui(false);
                 let _ = reply.send(BridgeResponse::pong());
             }
             BridgeRequest::GrabLinks { urls, page_url } => {
@@ -1478,7 +1924,7 @@ impl Coordinator {
         }
         let staged_count = urls.len();
         self.handle_command(UiCommand::AddLinks(urls.join("\n"))).await;
-        self.focus_grabber.store(true, Ordering::SeqCst);
+        self.wake_ui(true);
         BridgeResponse::accepted_grab(staged_count)
     }
 
@@ -1516,6 +1962,30 @@ impl Coordinator {
         } else {
             None
         };
+        if self.config.catch_dialog_launcher.is_some() && self.settings.confirm_browser_downloads {
+            let http = self.http.clone();
+            let internal_tx = self.internal_tx.clone();
+            tokio::spawn(async move {
+                let probe_result = match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    http.probe_for_catch(&url, ephemeral_headers.as_ref()),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(TransferError::Network("probe timed out".to_string())),
+                };
+                let _ = internal_tx.send(InternalEvent::BrowserCatchProbed {
+                    url,
+                    requested_filename: filename,
+                    has_explicit_filename,
+                    ephemeral_headers,
+                    probe_result,
+                    reply,
+                });
+            });
+            return;
+        }
         let (category_label, dest_dir) = self.settings.resolve_download_dir(&filename, false);
         let package_id = match self.db.create_package(&NewPackage {
             name: filename.clone(),
@@ -2186,6 +2656,25 @@ impl Coordinator {
             UiCommand::ClearToasts => {
                 self.toasts.clear();
             }
+            UiCommand::ConfirmBrowserCatch {
+                download_id,
+                filename,
+                dest_dir,
+                custom_dest_dir,
+                auto_extract,
+            } => {
+                self.confirm_browser_catch(
+                    download_id,
+                    filename,
+                    dest_dir,
+                    custom_dest_dir,
+                    auto_extract,
+                )
+                .await;
+            }
+            UiCommand::CancelBrowserCatch(download_id) => {
+                self.cancel_browser_catch(download_id);
+            }
             UiCommand::Shutdown => {}
         }
     }
@@ -2421,7 +2910,12 @@ impl Coordinator {
                         LogLevel::Error,
                         format!("Refusing to start download #{download_id}: {message}"),
                     );
-                    self.toast("Download blocked", message, true);
+                    self.toast_with_target(
+                        "Download blocked",
+                        message,
+                        true,
+                        Some(View::Downloads),
+                    );
                     return;
                 }
             };
@@ -2444,7 +2938,7 @@ impl Coordinator {
                 LogLevel::Error,
                 format!("Could not start download #{download_id}: {message}"),
             );
-            self.toast("Download failed", message, true);
+            self.toast_with_target("Download failed", message, true, Some(View::Downloads));
             return;
         }
 
@@ -2687,7 +3181,12 @@ impl Coordinator {
                     LogLevel::Error,
                     format!("Extraction failed for package #{package_id}: {err}"),
                 );
-                self.toast("Extraction failed", err.to_string(), true);
+                self.toast_with_target(
+                    "Extraction failed",
+                    err.to_string(),
+                    true,
+                    Some(View::Downloads),
+                );
             }
         }
     }
@@ -3029,6 +3528,18 @@ impl Coordinator {
         }
         let proxy_toggle_changed =
             incoming.proxy_pool_apply_to_http != self.settings.proxy_pool_apply_to_http;
+        if self.config.sync_autostart_registry
+            && incoming.launch_on_startup != self.settings.launch_on_startup
+        {
+            if let Err(err) = autostart::set_launch_on_startup(incoming.launch_on_startup) {
+                self.log(
+                    LogLevel::Error,
+                    format!("Failed to update Windows startup setting: {err}"),
+                );
+                self.toast("Startup setting failed", err.to_string(), true);
+                incoming.launch_on_startup = self.settings.launch_on_startup;
+            }
+        }
         match incoming.save_atomic(&self.paths.settings_path()) {
             Ok(()) => {
                 self.settings = incoming;

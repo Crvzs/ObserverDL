@@ -2,7 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -23,13 +24,32 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
     #[cfg(windows)]
     {
-        // DX12 first (wgpu picks the inbox Microsoft Basic Render Driver / WARP
-        // software adapter when a VM has no GPU) with OpenGL as the fallback.
-        // Vulkan is deliberately excluded so no non-inbox driver or SDK is needed.
-        setup.instance_descriptor.backends =
-            eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::GL;
+        // DX12 only on Windows (covers hardware GPUs and the inbox Microsoft Basic
+        // Render Driver / WARP software adapter on bare VMs) without loading OpenGL
+        // drivers alongside DX12.
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
     }
+    setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
+    setup.device_descriptor = Arc::new(|adapter| {
+        let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+            eframe::wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            eframe::wgpu::Limits::default()
+        };
+        eframe::wgpu::DeviceDescriptor {
+            label: Some("observerdl wgpu device"),
+            required_features: eframe::wgpu::Features::default(),
+            required_limits: eframe::wgpu::Limits {
+                max_texture_dimension_2d: 8192,
+                ..base_limits
+            },
+            memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+            trace: eframe::wgpu::Trace::Off,
+        }
+    });
     eframe::egui_wgpu::WgpuConfiguration {
+        present_mode: eframe::wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: Some(1),
         wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
         ..Default::default()
     }
@@ -74,6 +94,12 @@ fn main() -> anyhow::Result<()> {
         return run_screenshot(&path, &cli.screenshot_state, &cli.screenshot_size);
     }
 
+    // Single-instance handoff for normal desktop launches: if ObserverDL is
+    // already running (e.g. minimized to tray), raise that window and exit.
+    if cli.data_dir.is_none() && try_handoff_to_running_instance(cli.start_minimized) {
+        return Ok(());
+    }
+
     let paths = match cli.data_dir {
         Some(dir) => AppPaths::from_data_dir(dir),
         None => AppPaths::resolve_default().context("failed to resolve application paths")?,
@@ -81,43 +107,173 @@ fn main() -> anyhow::Result<()> {
 
     let config = CoordinatorConfig::new(paths)
         .with_system_toasts(true)
-        .with_browser_bridge(true);
+        .with_browser_bridge(true)
+        .with_autostart_sync(true)
+        .with_catch_dialog(true);
     let mut handle = CoordinatorHandle::start(config).context("failed to start coordinator")?;
     let initial = handle
         .take_initial_snapshot()
         .unwrap_or_else(UiSnapshot::default);
 
     let start_minimized = cli.start_minimized;
-    let focus_grabber = cli.focus_grabber && !start_minimized;
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(branding::APP_NAME)
-            .with_icon(Arc::new(observerdl_app::theme::app_icon()))
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([1024.0, 680.0])
-            .with_visible(!start_minimized)
-            .with_active(!start_minimized),
-        renderer: eframe::Renderer::Wgpu,
-        wgpu_options: wgpu_options(),
-        ..Default::default()
-    };
-
-    let result = eframe::run_native(
-        branding::APP_NAME,
-        native_options,
-        Box::new(move |cc| {
-            observerdl_app::theme::install(&cc.egui_ctx);
-            let _ = observerdl_app::tray::install_tray();
-            let app = ObserverApp::live(handle, initial);
-            let app = if focus_grabber {
-                app.with_grabber_focus()
-            } else {
-                app
-            };
-            Ok(Box::new(app))
-        }),
+    let mut focus_grabber = cli.focus_grabber && !start_minimized;
+    let tray_notified = Arc::new(AtomicBool::new(false));
+    let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let _ = observerdl_app::tray::start_tray_service(
+        handle.command_sender(),
+        handle.shutdown_complete_flag(),
+        Some(wake_tx),
     );
-    result.map_err(|err| anyhow::anyhow!("failed to run desktop window: {err}"))
+
+    let mut show_now = !start_minimized;
+    let mut last_snapshot = initial;
+    let mut handle_opt = Some(handle);
+    let mut wake_rx_opt = Some(wake_rx);
+
+    // Open/close loop using `run_and_return: true`: closing to tray completely
+    // destroys the winit/wgpu window (avoiding eframe 0.32's hidden ControlFlow::Poll
+    // CPU spin) while keeping the background coordinator, named pipe, and custom
+    // Observer OS tray menu running at 0.00% CPU.
+    loop {
+        if !show_now {
+            observerdl_app::tray::trim_process_memory();
+            let Some(rx) = wake_rx_opt.take() else {
+                break;
+            };
+            if rx.recv().is_err() {
+                break;
+            }
+            if let Some(h) = handle_opt.as_mut() {
+                if h.take_focus_grabber_request() {
+                    focus_grabber = true;
+                }
+                if let Some(fresh) = h.try_recv_snapshot() {
+                    last_snapshot = fresh;
+                }
+            }
+        }
+
+        let Some(mut handle) = handle_opt.take() else {
+            break;
+        };
+        if let Some(fresh) = handle.try_recv_snapshot() {
+            last_snapshot = fresh;
+        }
+        let return_slot: Arc<Mutex<Option<CoordinatorHandle>>> = Arc::new(Mutex::new(None));
+        let stay_in_tray = Arc::new(AtomicBool::new(false));
+        let return_slot_for_app = return_slot.clone();
+        let stay_in_tray_for_app = stay_in_tray.clone();
+        let tray_notified_for_app = tray_notified.clone();
+        let snapshot_for_app = last_snapshot.clone();
+        let open_grabber = focus_grabber;
+        focus_grabber = false;
+
+        let native_options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title(branding::APP_NAME)
+                .with_icon(Arc::new(observerdl_app::theme::app_icon()))
+                .with_inner_size([1280.0, 800.0])
+                .with_min_inner_size([1024.0, 680.0])
+                .with_visible(true)
+                .with_active(true),
+            renderer: eframe::Renderer::Wgpu,
+            wgpu_options: wgpu_options(),
+            run_and_return: true,
+            ..Default::default()
+        };
+
+        let result = eframe::run_native(
+            branding::APP_NAME,
+            native_options,
+            Box::new(move |cc| {
+                observerdl_app::theme::install(&cc.egui_ctx);
+                #[cfg(windows)]
+                let main_hwnd = {
+                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                    cc.window_handle()
+                        .ok()
+                        .and_then(|wh| match wh.as_raw() {
+                            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+                            _ => None,
+                        })
+                };
+                #[cfg(not(windows))]
+                let main_hwnd: Option<isize> = None;
+                observerdl_app::tray::attach_gui_window(cc.egui_ctx.clone(), main_hwnd);
+                let app = ObserverApp::live(handle, snapshot_for_app).with_tray_handoff(
+                    return_slot_for_app,
+                    stay_in_tray_for_app,
+                    tray_notified_for_app,
+                );
+                let app = if open_grabber {
+                    app.with_grabber_focus()
+                } else {
+                    app
+                };
+                Ok(Box::new(app))
+            }),
+        );
+        result.map_err(|err| anyhow::anyhow!("failed to run desktop window: {err}"))?;
+
+        if !stay_in_tray.load(Ordering::SeqCst) {
+            if let Some(mut h) = return_slot.lock().ok().and_then(|mut g| g.take()) {
+                h.shutdown();
+            }
+            break;
+        }
+
+        handle_opt = return_slot.lock().ok().and_then(|mut g| g.take());
+        let Some(ref h) = handle_opt else {
+            break;
+        };
+        let (next_tx, next_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        observerdl_app::tray::detach_gui_window(next_tx);
+        // Close the sub-millisecond window where a focus signal arrived right during teardown.
+        let reopen_grabber = h.take_focus_grabber_request();
+        let reopen_window = h.take_focus_window_request();
+        if reopen_grabber || reopen_window {
+            focus_grabber = reopen_grabber;
+            show_now = true;
+        } else {
+            wake_rx_opt = Some(next_rx);
+            show_now = false;
+        }
+    }
+
+    if let Some(mut h) = handle_opt {
+        h.shutdown();
+    }
+    Ok(())
+}
+
+fn try_handoff_to_running_instance(start_minimized: bool) -> bool {
+    let pipe_name = observerdl_native_host::pipe::default_pipe_name();
+    let host_exe = std::env::current_exe().unwrap_or_default();
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    rt.block_on(async move {
+        let Ok(client) = observerdl_native_host::pipe::connect_pipe(&pipe_name) else {
+            return false;
+        };
+        drop(client);
+        if start_minimized {
+            // Already running quietly in the background; nothing else to do.
+            return true;
+        }
+        let request = observerdl_native_host::protocol::BridgeRequest::FocusWindow;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1200),
+            observerdl_native_host::client::deliver_request(
+                &pipe_name, request, &host_exe, false,
+            ),
+        )
+        .await;
+        true
+    })
 }
 
 fn run_screenshot(path: &Path, state: &str, size: &str) -> anyhow::Result<()> {
