@@ -15,7 +15,7 @@ ObserverDL combines a multi-connection HTTP/2 download engine, native Mega file 
 - **Link Grabber UX** — paste via `Ctrl+V`, right-click context menus (`Paste`, `Paste & Stage`, `Copy`, `Clear`), or opt-in Clipboard Watch; selectively pick files or subfolders in large packages with live search filtering; inline rename with automatic file-extension protection.
 - **Category auto-sorting** — automatically routes downloads into configurable folders (`Compressed`, `Videos`, `Music`, `Photos`, `Programs`, `Documents`) by file type unless overridden per package with `CHOOSE FOLDER`.
 - **Archive auto-extraction** — extracts `.zip`, `.7z`, and `.rar` (including multi-part volumes) with zip-slip protection and in-memory-only password prompts for encrypted archives.
-- **Browser companion extension** — unpacked Manifest V3 extension for Chromium and Firefox communicating over a current-user-DACL Windows named pipe; catches downloads with ephemeral in-memory cookies (never written to disk or logs) and hands back auth-gated downloads cleanly.
+- **Browser companion extension** — Manifest V3 extension available on the [Chrome Web Store](https://chromewebstore.google.com/detail/observerdl-browser-bridge/bipjbhkefkioggaocjgijjcccjknjhbn) (and unpacked for Firefox) communicating over a current-user-DACL Windows named pipe; catches downloads with ephemeral in-memory cookies (never written to disk or logs), shows a hover video download button with quality picker on embedded videos, and hands back auth-gated downloads cleanly.
 
 ## Screenshots
 
@@ -63,10 +63,10 @@ cargo build --release -p observerdl-app
 
 To build the installer and portable package, see [scripts/build-release.ps1](scripts/build-release.ps1) and [installer/observerdl.iss](installer/observerdl.iss).
 
-## Browser Extension (Developer Mode)
+## Browser Extension
 
-1. Launch ObserverDL, open **Settings → Browser Extension**, and click **REGISTER HOST** (writes HKCU native messaging registry keys only — no admin required).
-2. Load the unpacked extension from [extension/chromium](extension/chromium) (Chrome / Edge / Brave) or [extension/firefox](extension/firefox) (Firefox).
+- **Chrome / Edge / Brave:** Install [**ObserverDL Browser Bridge** from the Chrome Web Store](https://chromewebstore.google.com/detail/observerdl-browser-bridge/bipjbhkefkioggaocjgijjcccjknjhbn). The ObserverDL installer registers the native messaging host automatically (or open **Settings → Browser Extension → REGISTER HOST** if using the portable build).
+- **Firefox / Developer Mode:** Load the unpacked extension from [extension/firefox](extension/firefox) or [extension/chromium](extension/chromium) after registering the host in **Settings → Browser Extension**.
 
 ## Workspace Layout
 
