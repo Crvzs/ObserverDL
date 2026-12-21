@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "ObserverDL Browser Bridge",
   "short_name": "ObserverDL",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Catch browser downloads into ObserverDL with ephemeral in-memory session cookies.",
   "browser_specific_settings": {
     "gecko": {
