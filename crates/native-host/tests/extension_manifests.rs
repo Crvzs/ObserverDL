@@ -304,10 +304,12 @@ fn background_script_ignores_historical_or_non_active_downloads() {
     for needle in [
         "MAX_CATCH_AGE_MS",
         "function isFreshActiveDownload(",
-        "item.state !== \"in_progress\"",
+        "if (item.state !== \"in_progress\") return false;",
         "item.endTime",
         "item.paused === true",
+        "typeof item.startTime !== \"string\"",
         "Date.parse(item.startTime)",
+        "if (!Number.isFinite(startMs)) return false;",
         "if (!isFreshActiveDownload(item)) return;",
     ] {
         assert!(

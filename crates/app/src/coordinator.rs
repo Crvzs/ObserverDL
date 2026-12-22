@@ -9,7 +9,7 @@
 //! embedded Lua resolvers load offline, update checks only run when the user
 //! explicitly clicks "Check for Updates", and clipboard watching defaults off.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -532,6 +532,8 @@ struct Coordinator {
     removed_part_paths: HashMap<DownloadId, PathBuf>,
     pending_catches: HashMap<DownloadId, PendingCatch>,
     pending_confirm_catches: HashSet<DownloadId>,
+    active_catch_dialog: Option<DownloadId>,
+    queued_catch_dialogs: VecDeque<CatchDialogRequest>,
     focus_grabber: Arc<AtomicBool>,
     focus_window: Arc<AtomicBool>,
     registration_options: RegistrationOptions,
@@ -656,6 +658,8 @@ impl Coordinator {
             removed_part_paths: HashMap::new(),
             pending_catches: HashMap::new(),
             pending_confirm_catches: HashSet::new(),
+            active_catch_dialog: None,
+            queued_catch_dialogs: VecDeque::new(),
             focus_grabber,
             focus_window,
             registration_options,
@@ -1736,10 +1740,39 @@ impl Coordinator {
             category_label: category_label.map(ToString::to_string),
             auto_extract: self.settings.auto_extract_archives,
         };
-        if let Some(launcher) = self.config.catch_dialog_launcher.clone() {
-            launcher(dialog_req, self.commands_tx.clone());
+        self.dispatch_or_queue_catch_dialog(dialog_req);
+    }
+
+    fn dispatch_or_queue_catch_dialog(&mut self, dialog_req: CatchDialogRequest) {
+        if self.config.catch_dialog_launcher.is_none() {
+            self.cancel_browser_catch(dialog_req.download_id);
+            return;
+        }
+        if self.active_catch_dialog.is_none() {
+            if let Some(launcher) = self.config.catch_dialog_launcher.clone() {
+                self.active_catch_dialog = Some(dialog_req.download_id);
+                launcher(dialog_req, self.commands_tx.clone());
+            }
         } else {
-            self.cancel_browser_catch(download_id);
+            self.queued_catch_dialogs.push_back(dialog_req);
+        }
+    }
+
+    fn pump_next_catch_dialog(&mut self) {
+        if self.active_catch_dialog.is_some() {
+            return;
+        }
+        while let Some(next) = self.queued_catch_dialogs.pop_front() {
+            if !self.pending_confirm_catches.contains(&next.download_id) {
+                continue;
+            }
+            if let Some(launcher) = self.config.catch_dialog_launcher.clone() {
+                self.active_catch_dialog = Some(next.download_id);
+                launcher(next, self.commands_tx.clone());
+                return;
+            } else {
+                self.cancel_browser_catch(next.download_id);
+            }
         }
     }
 
@@ -1752,6 +1785,30 @@ impl Coordinator {
         auto_extract: bool,
     ) {
         self.pending_confirm_catches.remove(&download_id);
+        self.queued_catch_dialogs
+            .retain(|req| req.download_id != download_id);
+        if self.active_catch_dialog == Some(download_id) {
+            self.active_catch_dialog = None;
+        }
+        self.confirm_browser_catch_inner(
+            download_id,
+            filename,
+            dest_dir,
+            custom_dest_dir,
+            auto_extract,
+        )
+        .await;
+        self.pump_next_catch_dialog();
+    }
+
+    async fn confirm_browser_catch_inner(
+        &mut self,
+        download_id: DownloadId,
+        filename: String,
+        dest_dir: PathBuf,
+        custom_dest_dir: bool,
+        auto_extract: bool,
+    ) {
         let Some(record) = self.db.get_download(download_id).ok().flatten() else {
             self.wipe_ephemeral_headers(download_id);
             return;
@@ -1839,6 +1896,14 @@ impl Coordinator {
 
     fn cancel_browser_catch(&mut self, download_id: DownloadId) {
         self.pending_confirm_catches.remove(&download_id);
+        self.queued_catch_dialogs
+            .retain(|req| req.download_id != download_id);
+        let was_active = if self.active_catch_dialog == Some(download_id) {
+            self.active_catch_dialog = None;
+            true
+        } else {
+            false
+        };
         self.wipe_ephemeral_headers(download_id);
         self.download_meta.remove(&download_id);
         self.live.remove(&download_id);
@@ -1861,9 +1926,14 @@ impl Coordinator {
             LogLevel::Info,
             format!("Cancelled browser download #{download_id}"),
         );
+        if was_active {
+            self.pump_next_catch_dialog();
+        }
     }
 
     fn cleanup_pending_confirm_catches(&mut self) {
+        self.active_catch_dialog = None;
+        self.queued_catch_dialogs.clear();
         let pending: Vec<DownloadId> = self.pending_confirm_catches.drain().collect();
         for download_id in pending {
             self.cancel_browser_catch(download_id);
@@ -3914,25 +3984,49 @@ fn rewrite_manifest_tool_urls(
 }
 
 #[cfg(windows)]
+const BRIDGE_PIPE_POOL_SIZE: usize = 4;
+
+#[cfg(windows)]
 async fn serve_bridge_pipe(
-    mut server: tokio::net::windows::named_pipe::NamedPipeServer,
+    first_server: tokio::net::windows::named_pipe::NamedPipeServer,
     pipe_name: String,
     internal_tx: UnboundedSender<InternalEvent>,
 ) {
-    loop {
-        if server.connect().await.is_err() {
-            return;
+    let mut servers = Vec::with_capacity(BRIDGE_PIPE_POOL_SIZE);
+    servers.push(first_server);
+    for _ in 1..BRIDGE_PIPE_POOL_SIZE {
+        if let Ok(extra) = bridge_pipe::create_pipe_server(&pipe_name, false) {
+            servers.push(extra);
         }
-        let connected = server;
-        let tx = internal_tx.clone();
-        tokio::spawn(async move {
-            handle_bridge_connection(connected, tx).await;
-        });
-        server = match bridge_pipe::create_pipe_server(&pipe_name, false) {
-            Ok(next) => next,
-            Err(_) => return,
-        };
     }
+
+    let mut workers = tokio::task::JoinSet::new();
+    for mut server in servers {
+        let name = pipe_name.clone();
+        let tx = internal_tx.clone();
+        workers.spawn(async move {
+            loop {
+                if server.connect().await.is_err() {
+                    return;
+                }
+                // Pre-create the replacement listening instance BEFORE spawning
+                // the connection handler so there is never a zero-listener gap
+                // that triggers ERROR_FILE_NOT_FOUND / spurious auto-launches.
+                let next = bridge_pipe::create_pipe_server(&name, false);
+                let connected = server;
+                let conn_tx = tx.clone();
+                tokio::spawn(async move {
+                    handle_bridge_connection(connected, conn_tx).await;
+                });
+                server = match next {
+                    Ok(next) => next,
+                    Err(_) => return,
+                };
+            }
+        });
+    }
+
+    while workers.join_next().await.is_some() {}
 }
 
 #[cfg(windows)]

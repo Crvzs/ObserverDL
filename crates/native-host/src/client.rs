@@ -62,6 +62,40 @@ fn launch_sibling(host_exe: &Path, argument: &str) -> Result<(), String> {
         .map_err(|err| format!("failed to launch observerdl.exe: {err}"))
 }
 
+fn try_coordinated_launch(
+    pipe_name: &str,
+    host_exe: &Path,
+    argument: &str,
+) -> Result<(), String> {
+    let lock_name = pipe::autolaunch_mutex_name_for_pipe(pipe_name);
+    let _lock = pipe::AutoLaunchLock::acquire(&lock_name, Duration::from_secs(2));
+    let is_default_pipe = pipe_name.eq_ignore_ascii_case(&pipe::default_pipe_name());
+    let default_mutex = pipe::default_instance_mutex_name();
+
+    // Another native-host may have just spawned observerdl.exe while we waited for the lock.
+    if is_default_pipe && pipe::InstanceGuard::is_held(&default_mutex) {
+        return Ok(());
+    }
+    if pipe::connect_pipe(pipe_name).is_ok() {
+        return Ok(());
+    }
+
+    launch_sibling(host_exe, argument)?;
+
+    // Briefly hold the launch lock until the newly spawned app claims its instance mutex
+    // so concurrent native hosts skip spawning duplicates.
+    if is_default_pipe {
+        let wait_deadline = std::time::Instant::now() + Duration::from_millis(800);
+        while std::time::Instant::now() < wait_deadline {
+            if pipe::InstanceGuard::is_held(&default_mutex) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    Ok(())
+}
+
 async fn connect_with_retry(
     pipe_name: &str,
     host_exe: &Path,
@@ -89,7 +123,13 @@ async fn connect_with_retry(
                 if !launched {
                     match launch_argument {
                         Some(argument) => {
-                            launch_sibling(host_exe, argument)?;
+                            let pipe_owned = pipe_name.to_string();
+                            let host_owned = host_exe.to_path_buf();
+                            tokio::task::spawn_blocking(move || {
+                                try_coordinated_launch(&pipe_owned, &host_owned, argument)
+                            })
+                            .await
+                            .map_err(|err| format!("failed to coordinate ObserverDL launch: {err}"))??;
                             launched = true;
                         }
                         None => return Err("ObserverDL is not running".to_string()),

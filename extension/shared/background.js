@@ -649,15 +649,13 @@ async function isOverlayEnabled() {
 
 function isFreshActiveDownload(item, nowMs = Date.now()) {
   if (!item || typeof item !== "object") return false;
-  if (typeof item.state === "string" && item.state !== "in_progress") return false;
+  if (item.state !== "in_progress") return false;
   if (item.endTime) return false;
   if (item.paused === true) return false;
-  if (typeof item.startTime === "string" && item.startTime.length > 0) {
-    const startMs = Date.parse(item.startTime);
-    if (Number.isFinite(startMs) && nowMs - startMs > MAX_CATCH_AGE_MS) {
-      return false;
-    }
-  }
+  if (typeof item.startTime !== "string" || item.startTime.length === 0) return false;
+  const startMs = Date.parse(item.startTime);
+  if (!Number.isFinite(startMs)) return false;
+  if (nowMs - startMs > MAX_CATCH_AGE_MS) return false;
   return true;
 }
 

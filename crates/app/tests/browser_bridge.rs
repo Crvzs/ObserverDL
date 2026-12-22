@@ -678,3 +678,144 @@ async fn catch_download_dialog_still_bypasses_401_without_opening_dialog() {
 
     handle.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn burst_concurrent_pipe_requests_never_drop_or_hit_not_found() {
+    let dir = tempdir().unwrap();
+    let pipe_name = unique_pipe_name();
+    let mut handle = start(AppPaths::from_data_dir(dir.path()), &pipe_name);
+    let host_exe = Path::new(r"C:\ObserverDL\observerdl-native-host.exe");
+
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let pipe = pipe_name.clone();
+        let host = host_exe.to_path_buf();
+        set.spawn(async move { deliver_request(&pipe, BridgeRequest::Ping, &host, false).await });
+    }
+
+    let mut ok_count = 0usize;
+    while let Some(res) = set.join_next().await {
+        let response = res.expect("join burst ping task");
+        match response {
+            BridgeResponse::Pong { app_name, .. } => {
+                assert_eq!(app_name, "ObserverDL");
+                ok_count += 1;
+            }
+            other => panic!("expected Pong during burst, got {other:?}"),
+        }
+    }
+    assert_eq!(ok_count, 16);
+
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_download_dialog_queues_concurrent_catches_one_at_a_time() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use observerdl_app::catch_dialog::CatchDialogRequest;
+
+    let payload = vec![0x33u8; 8 * 1024];
+    let server = MockHttpServer::start(MockServerConfig {
+        body: payload.clone(),
+        support_ranges: true,
+        ..Default::default()
+    })
+    .await;
+
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("app-data");
+    let out_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let seq = Arc::new(AtomicUsize::new(0));
+    let in_flight_cb = in_flight.clone();
+    let max_cb = max_in_flight.clone();
+    let seq_cb = seq.clone();
+    let out_dir_cb = out_dir.clone();
+
+    let launcher = Arc::new(
+        move |req: CatchDialogRequest, tx: tokio::sync::mpsc::UnboundedSender<UiCommand>| {
+            let current = in_flight_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            max_cb.fetch_max(current, Ordering::SeqCst);
+            let idx = seq_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            let in_flight_done = in_flight_cb.clone();
+            let dest = out_dir_cb.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(40));
+                in_flight_done.fetch_sub(1, Ordering::SeqCst);
+                let _ = tx.send(UiCommand::ConfirmBrowserCatch {
+                    download_id: req.download_id,
+                    filename: format!("queued_{idx}.bin"),
+                    dest_dir: dest,
+                    custom_dest_dir: true,
+                    auto_extract: false,
+                });
+            });
+        },
+    );
+
+    let paths = AppPaths::from_data_dir(data_dir);
+    let pipe_name = unique_pipe_name();
+    let config = CoordinatorConfig::new(paths)
+        .with_system_toasts(false)
+        .with_bridge_pipe_name(&pipe_name)
+        .with_catch_dialog_launcher(launcher);
+    let mut handle = CoordinatorHandle::start(config).expect("start coordinator with dialog queue");
+    configure_downloads(&mut handle, &out_dir).await;
+
+    let mut set = tokio::task::JoinSet::new();
+    for i in 1..=3 {
+        let pipe = pipe_name.clone();
+        let url = server.url(&format!("/item_{i}.bin"));
+        set.spawn(async move {
+            let host_exe = Path::new(r"C:\ObserverDL\observerdl-native-host.exe");
+            deliver_request(
+                &pipe,
+                BridgeRequest::CatchDownload {
+                    url,
+                    filename: Some(format!("item_{i}.bin")),
+                    referer: None,
+                    user_agent: None,
+                    cookie: None,
+                },
+                host_exe,
+                false,
+            )
+            .await
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        let response = res.expect("join catch task");
+        assert!(
+            matches!(
+                &response,
+                BridgeResponse::Accepted {
+                    mode,
+                    download_id: Some(_),
+                    ..
+                } if mode == "catch"
+            ),
+            "expected Accepted catch, got {response:?}"
+        );
+    }
+
+    wait_for(&mut handle, "all 3 queued catches completed", |snapshot| {
+        snapshot.completed_count() == 3
+    })
+    .await;
+
+    assert_eq!(
+        max_in_flight.load(Ordering::SeqCst),
+        1,
+        "catch dialogs must open strictly one at a time"
+    );
+    for idx in 1..=3 {
+        assert_eq!(std::fs::read(out_dir.join(format!("queued_{idx}.bin"))).unwrap(), payload);
+    }
+
+    handle.shutdown();
+}

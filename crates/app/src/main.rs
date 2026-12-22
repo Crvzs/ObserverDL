@@ -94,11 +94,29 @@ fn main() -> anyhow::Result<()> {
         return run_screenshot(&path, &cli.screenshot_state, &cli.screenshot_size);
     }
 
-    // Single-instance handoff for normal desktop launches: if ObserverDL is
-    // already running (e.g. minimized to tray), raise that window and exit.
-    if cli.data_dir.is_none() && try_handoff_to_running_instance(cli.start_minimized) {
-        return Ok(());
-    }
+    // Single-instance enforcement for normal desktop launches: hold a per-user
+    // kernel mutex for the process lifetime so concurrent launches can never
+    // spawn multiple ObserverDL processes.
+    let _instance_guard = if cli.data_dir.is_none() {
+        let mutex_name = observerdl_native_host::pipe::default_instance_mutex_name();
+        match observerdl_native_host::pipe::InstanceGuard::try_acquire(&mutex_name) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                if !cli.start_minimized {
+                    let _ = handoff_focus_to_running_instance();
+                }
+                return Ok(());
+            }
+            Err(_) => {
+                if !cli.start_minimized && handoff_focus_to_running_instance() {
+                    return Ok(());
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let paths = match cli.data_dir {
         Some(dir) => AppPaths::from_data_dir(dir),
@@ -246,9 +264,8 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn try_handoff_to_running_instance(start_minimized: bool) -> bool {
+fn handoff_focus_to_running_instance() -> bool {
     let pipe_name = observerdl_native_host::pipe::default_pipe_name();
-    let host_exe = std::env::current_exe().unwrap_or_default();
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -256,23 +273,35 @@ fn try_handoff_to_running_instance(start_minimized: bool) -> bool {
         return false;
     };
     rt.block_on(async move {
-        let Ok(client) = observerdl_native_host::pipe::connect_pipe(&pipe_name) else {
-            return false;
-        };
-        drop(client);
-        if start_minimized {
-            // Already running quietly in the background; nothing else to do.
-            return true;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        let mut backoff = Duration::from_millis(30);
+        loop {
+            match observerdl_native_host::pipe::connect_pipe(&pipe_name) {
+                Ok(mut client) => {
+                    let request = observerdl_native_host::protocol::BridgeRequest::FocusWindow;
+                    let exchange = async {
+                        observerdl_native_host::protocol::write_frame_async(&mut client, &request)
+                            .await?;
+                        let _ = observerdl_native_host::protocol::read_frame_async(&mut client)
+                            .await?;
+                        Ok::<(), observerdl_native_host::protocol::FrameError>(())
+                    };
+                    let _ = tokio::time::timeout(Duration::from_millis(1200), exchange).await;
+                    return true;
+                }
+                Err(err)
+                    if observerdl_native_host::pipe::is_pipe_not_found(&err)
+                        || observerdl_native_host::pipe::is_pipe_busy(&err) =>
+                {
+                    if tokio::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_millis(150));
+                }
+                Err(_) => return false,
+            }
         }
-        let request = observerdl_native_host::protocol::BridgeRequest::FocusWindow;
-        let _ = tokio::time::timeout(
-            Duration::from_millis(1200),
-            observerdl_native_host::client::deliver_request(
-                &pipe_name, request, &host_exe, false,
-            ),
-        )
-        .await;
-        true
     })
 }
 
