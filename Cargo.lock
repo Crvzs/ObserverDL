@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "observerdl-app"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3332,7 +3332,7 @@ dependencies = [
 
 [[package]]
 name = "observerdl-cli"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -3350,7 +3350,7 @@ dependencies = [
 
 [[package]]
 name = "observerdl-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3368,7 +3368,7 @@ dependencies = [
 
 [[package]]
 name = "observerdl-engine"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -3399,7 +3399,7 @@ dependencies = [
 
 [[package]]
 name = "observerdl-native-host"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3416,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "observerdl-resolvers"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",

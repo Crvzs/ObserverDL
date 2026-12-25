@@ -180,11 +180,6 @@ pub(crate) async fn probe_url_classified(
         })?;
 
     let head_status = head_resp.status();
-    if head_status == StatusCode::UNAUTHORIZED {
-        return Err(ProbeFailure::Fatal(TransferError::AuthRequired {
-            status: head_status.as_u16(),
-        }));
-    }
     if head_status.as_u16() == 509 {
         return Err(ProbeFailure::RetryableProxy(TransferError::QuotaExceeded));
     }
@@ -195,12 +190,13 @@ pub(crate) async fn probe_url_classified(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
 
-    // Fall back from HEAD to GET Range: bytes=0-0 when HEAD is disallowed/forbidden
-    // (common on S3/R2/CDN pre-signed GET URLs), or when HEAD omits/zeros Content-Length
-    // (common on dynamic image CDNs) or omits Accept-Ranges.
+    // Fall back from HEAD to GET Range: bytes=0-0 when HEAD is disallowed/rejected
+    // (common on S3/R2/GitHub pre-signed GET URLs which return 401 or 403 on HEAD),
+    // or when HEAD omits/zeros Content-Length (dynamic image CDNs) or Accept-Ranges.
     let need_range_fallback = matches!(
         head_status,
         StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
             | StatusCode::FORBIDDEN
             | StatusCode::METHOD_NOT_ALLOWED
             | StatusCode::NOT_IMPLEMENTED

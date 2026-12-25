@@ -328,3 +328,45 @@ fn background_script_ignores_historical_or_non_active_downloads() {
         "isFreshActiveDownload(item) must be called inside handleCreated"
     );
 }
+
+#[test]
+fn background_script_pauses_before_catch_and_cleans_up_duplicates() {
+    let root = extension_root();
+    let background = std::fs::read_to_string(root.join("shared/background.js")).unwrap();
+    for needle in [
+        "const pendingCatchHolds = new Map();",
+        "function beginCatchHold(",
+        "function releaseCatchHold(",
+        "api.downloads.onDeterminingFilename",
+        "async function resumeBrowserDownload(",
+        "callApi(api.downloads, \"resume\", itemId)",
+        "async function cancelAndCleanupBrowserDownload(",
+        "callApi(api.downloads, \"cancel\", itemId)",
+        "callApi(api.downloads, \"removeFile\", itemId)",
+        "callApi(api.downloads, \"erase\", { id: itemId })",
+        "callApi(api.downloads, \"pause\", item.id)",
+    ] {
+        assert!(
+            background.contains(needle),
+            "shared/background.js missing duplicate-download guard: {needle}"
+        );
+    }
+
+    let handle_idx = background
+        .find("async function handleCreated(")
+        .expect("handleCreated missing");
+    let handle_body = &background[handle_idx..];
+    let hold_idx = handle_body
+        .find("beginCatchHold(item.id);")
+        .expect("beginCatchHold call missing in handleCreated");
+    let pause_idx = handle_body
+        .find("callApi(api.downloads, \"pause\", item.id)")
+        .expect("pause call missing in handleCreated");
+    let send_idx = handle_body
+        .find("sendNative(request)")
+        .expect("sendNative(request) missing in handleCreated");
+    assert!(
+        hold_idx < pause_idx && pause_idx < send_idx,
+        "browser download must register hold and pause BEFORE sendNative(request)"
+    );
+}

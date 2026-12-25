@@ -659,107 +659,229 @@ function isFreshActiveDownload(item, nowMs = Date.now()) {
   return true;
 }
 
+const pendingCatchHolds = new Map();
+const FILENAME_HOLD_TIMEOUT_MS = 5_000;
+
+function beginCatchHold(itemId) {
+  if (typeof itemId !== "number") return;
+  if (!pendingCatchHolds.has(itemId)) {
+    pendingCatchHolds.set(itemId, { suggest: null, timer: null, resolved: false });
+  }
+}
+
+function releaseCatchHold(itemId, invokeSuggest) {
+  const entry = pendingCatchHolds.get(itemId);
+  if (!entry) return;
+  entry.resolved = true;
+  if (entry.timer !== null) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  const suggest = entry.suggest;
+  entry.suggest = null;
+  pendingCatchHolds.delete(itemId);
+  if (invokeSuggest && typeof suggest === "function") {
+    try {
+      suggest();
+    } catch (_err) {
+      // ignore if download was already cancelled or finalized
+    }
+  }
+}
+
+async function resumeBrowserDownload(itemId) {
+  releaseCatchHold(itemId, true);
+  try {
+    await callApi(api.downloads, "resume", itemId);
+    return true;
+  } catch (_err) {
+    return false;
+  }
+}
+
+async function cancelAndCleanupBrowserDownload(itemId) {
+  let completedBeforeCancel = false;
+  try {
+    await callApi(api.downloads, "cancel", itemId);
+  } catch (_err) {
+    try {
+      const items = await callApi(api.downloads, "search", { id: itemId });
+      const current = Array.isArray(items) ? items[0] : null;
+      if (current && current.state === "complete") {
+        completedBeforeCancel = true;
+      }
+    } catch (_searchErr) {
+      // ignore
+    }
+  }
+  releaseCatchHold(itemId, true);
+  if (completedBeforeCancel) {
+    try {
+      await callApi(api.downloads, "removeFile", itemId);
+    } catch (_err) {
+      // File may already be deleted or unavailable.
+    }
+  }
+  try {
+    await callApi(api.downloads, "erase", { id: itemId });
+  } catch (_err) {
+    // ignore
+  }
+}
+
 async function handleCreated(item) {
-  if (!item || typeof item.url !== "string") return;
+  if (!item || typeof item !== "object") return;
   if (!isFreshActiveDownload(item)) return;
-  const url = item.url;
+  const url = isHttpUrl(item.url)
+    ? item.url
+    : isHttpUrl(item.finalUrl)
+      ? item.finalUrl
+      : "";
   // Leave non-HTTP(S), blob:, data:, file:, POST-initiated, and extension-initiated downloads untouched.
-  if (!isHttpUrl(url)) return;
+  if (!url) return;
   if (item.byExtensionId) return;
   if (typeof item.method === "string" && item.method.toUpperCase() !== "GET") return;
-  if (
-    (await isRecentPost(url)) ||
-    (typeof item.finalUrl === "string" && (await isRecentPost(item.finalUrl)))
-  ) {
-    return;
-  }
 
-  // Consume a one-time bypass token issued after a 401/403/login-page catch.
-  if (await takeBypass(url)) return;
-
-  if (!(await isCatchEnabled())) return;
-  if (await takeBypass(url)) return;
-
-  let cookies = [];
+  // Register a synchronous hold BEFORE the first await so onDeterminingFilename
+  // suspends Save As dialogs and final file writes while we inspect and hand off,
+  // and pause immediately so fast files don't finish before ObserverDL replies.
+  beginCatchHold(item.id);
+  let pausedByUs = false;
+  const releaseAndResume = async () => {
+    releaseCatchHold(item.id, true);
+    if (pausedByUs) {
+      await resumeBrowserDownload(item.id);
+    }
+  };
   try {
-    cookies = await callApi(api.cookies, "getAll", { url });
+    await callApi(api.downloads, "pause", item.id);
+    pausedByUs = true;
   } catch (_err) {
-    cookies = [];
+    // Download may have already completed or cannot be paused; continue cleanly.
   }
-  const cookieHeader = Array.isArray(cookies)
-    ? cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ")
-    : "";
-  cookies = [];
 
-  const referer =
-    typeof item.referrer === "string" && isHttpUrl(item.referrer) ? item.referrer : "";
-  const userAgent =
-    typeof navigator !== "undefined" && typeof navigator.userAgent === "string"
-      ? navigator.userAgent
-      : "";
-  const filename = suggestedFilename(item.filename);
-
-  const request = { type: "catch_download", url };
-  if (filename) request.filename = filename;
-  if (referer) request.referer = referer;
-  if (userAgent) request.user_agent = userAgent;
-  if (cookieHeader) request.cookie = cookieHeader;
-
-  let response;
   try {
-    response = await sendNative(request);
-  } catch (_err) {
-    // Native host unavailable or crashed: leave the browser download untouched.
-    return;
-  }
-  if (!response || typeof response.type !== "string") return;
+    if (
+      (await isRecentPost(url)) ||
+      (typeof item.finalUrl === "string" && (await isRecentPost(item.finalUrl)))
+    ) {
+      await releaseAndResume();
+      return;
+    }
 
-  if (response.type === "accepted" && response.mode === "catch") {
-    // Only cancel and erase the browser item after ObserverDL acknowledged the catch.
+    // Consume a one-time bypass token issued after a 401/403/login-page catch.
+    if (
+      (await takeBypass(url)) ||
+      (typeof item.finalUrl === "string" &&
+        item.finalUrl !== url &&
+        (await takeBypass(item.finalUrl)))
+    ) {
+      await releaseAndResume();
+      return;
+    }
+
+    if (!(await isCatchEnabled())) {
+      await releaseAndResume();
+      return;
+    }
+    if (await takeBypass(url)) {
+      await releaseAndResume();
+      return;
+    }
+
+    let cookies = [];
     try {
-      await callApi(api.downloads, "cancel", item.id);
-      await callApi(api.downloads, "erase", { id: item.id });
+      cookies = await callApi(api.cookies, "getAll", { url });
     } catch (_err) {
-      // The browser download may already have completed; nothing else to do.
+      cookies = [];
     }
-    return;
-  }
+    const cookieHeader = Array.isArray(cookies)
+      ? cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ")
+      : "";
+    cookies = [];
 
-  if (response.type === "bypass_required") {
-    const targetUrl = isHttpUrl(response.url) ? response.url : url;
-    const ttlSecs =
-      Number.isFinite(Number(response.ttl_secs)) && Number(response.ttl_secs) > 0
-        ? Number(response.ttl_secs)
-        : DEFAULT_BYPASS_TTL_SECS;
-    await rememberBypass(targetUrl, ttlSecs * 1000);
-    // Avoid creating a duplicate download if the original browser item is still active
-    // or already completed for the same URL.
-    let originalStillHandling = false;
-    if (targetUrl === url) {
-      try {
-        const items = await callApi(api.downloads, "search", { id: item.id });
-        const current = Array.isArray(items) ? items[0] : null;
-        if (current && (current.state === "in_progress" || current.state === "complete")) {
+    const referer =
+      typeof item.referrer === "string" && isHttpUrl(item.referrer) ? item.referrer : "";
+    const userAgent =
+      typeof navigator !== "undefined" && typeof navigator.userAgent === "string"
+        ? navigator.userAgent
+        : "";
+    const filename = suggestedFilename(item.filename);
+
+    const request = { type: "catch_download", url };
+    if (filename) request.filename = filename;
+    if (referer) request.referer = referer;
+    if (userAgent) request.user_agent = userAgent;
+    if (cookieHeader) request.cookie = cookieHeader;
+
+    let response;
+    try {
+      response = await sendNative(request);
+    } catch (_err) {
+      // Native host unavailable or crashed: resume the paused browser download.
+      await releaseAndResume();
+      return;
+    }
+    if (!response || typeof response.type !== "string") {
+      await releaseAndResume();
+      return;
+    }
+
+    if (response.type === "accepted" && response.mode === "catch") {
+      // Cancel, remove any raced duplicate file, and erase from the browser shelf.
+      await cancelAndCleanupBrowserDownload(item.id);
+      return;
+    }
+
+    if (response.type === "bypass_required") {
+      const targetUrl = isHttpUrl(response.url) ? response.url : url;
+      const ttlSecs =
+        Number.isFinite(Number(response.ttl_secs)) && Number(response.ttl_secs) > 0
+          ? Number(response.ttl_secs)
+          : DEFAULT_BYPASS_TTL_SECS;
+      await rememberBypass(targetUrl, ttlSecs * 1000);
+      // Avoid creating a duplicate download if the original browser item can resume
+      // or already completed for the same URL.
+      let originalStillHandling = false;
+      if (targetUrl === url) {
+        releaseCatchHold(item.id, true);
+        if (pausedByUs && (await resumeBrowserDownload(item.id))) {
           originalStillHandling = true;
+        } else {
+          try {
+            const items = await callApi(api.downloads, "search", { id: item.id });
+            const current = Array.isArray(items) ? items[0] : null;
+            if (
+              current &&
+              ((current.state === "in_progress" && current.paused !== true) ||
+                current.state === "complete")
+            ) {
+              originalStillHandling = true;
+            }
+          } catch (_err) {
+            // Fall through and re-trigger once.
+          }
         }
-      } catch (_err) {
-        // Fall through and re-trigger once.
       }
-    }
-    if (!originalStillHandling) {
-      try {
-        await callApi(api.downloads, "download", {
-          url: targetUrl,
-          conflictAction: "uniquify",
-        });
-      } catch (_err) {
-        await forgetBypass(targetUrl);
+      if (!originalStillHandling) {
+        await cancelAndCleanupBrowserDownload(item.id);
+        try {
+          await callApi(api.downloads, "download", {
+            url: targetUrl,
+            conflictAction: "uniquify",
+          });
+        } catch (_err) {
+          await forgetBypass(targetUrl);
+        }
       }
+      return;
     }
-    return;
-  }
 
-  // rejected: leave the original browser download undisturbed.
+    // rejected: resume the original browser download undisturbed.
+    await releaseAndResume();
+  } catch (_err) {
+    await releaseAndResume();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1057,6 +1179,21 @@ if (api.webRequest && api.webRequest.onResponseStarted) {
     { urls: ["http://*/*", "https://*/*"], types: MEDIA_RESPONSE_TYPES },
     ["responseHeaders"],
   );
+}
+
+if (api.downloads && api.downloads.onDeterminingFilename) {
+  api.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    if (!item || typeof item.id !== "number") return undefined;
+    const hold = pendingCatchHolds.get(item.id);
+    if (!hold || hold.resolved) return undefined;
+    hold.suggest = suggest;
+    if (hold.timer === null) {
+      hold.timer = setTimeout(() => {
+        releaseCatchHold(item.id, true);
+      }, FILENAME_HOLD_TIMEOUT_MS);
+    }
+    return true;
+  });
 }
 
 if (api.downloads && api.downloads.onCreated) {

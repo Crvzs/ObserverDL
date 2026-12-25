@@ -819,3 +819,142 @@ async fn catch_download_dialog_queues_concurrent_catches_one_at_a_time() {
 
     handle.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_download_dialog_recovers_when_head_returns_401_and_range_get_succeeds() {
+    use std::sync::{Arc, Mutex};
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+    use observerdl_app::catch_dialog::CatchDialogRequest;
+
+    // Simulates GitHub Releases with logged-in cookies: HEAD redirects to an S3
+    // pre-signed GET URL that rejects HEAD with 401 Unauthorized, while GET with
+    // Range: bytes=0-0 returns 206 Partial Content and Content-Disposition.
+    let payload: Vec<u8> = (0u8..=255).cycle().take(32 * 1024).collect();
+    let payload_for_get = payload.clone();
+    let app = Router::new().route(
+        "/releases/download/v1.0/tool-setup.exe",
+        get(move |headers: HeaderMap| {
+            let data = payload_for_get.clone();
+            async move {
+                let total = data.len();
+                if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                    if range == "bytes=0-0" {
+                        return (
+                            StatusCode::PARTIAL_CONTENT,
+                            [
+                                (header::CONTENT_RANGE, format!("bytes 0-0/{total}")),
+                                (header::ACCEPT_RANGES, "bytes".to_string()),
+                                (
+                                    header::CONTENT_DISPOSITION,
+                                    "attachment; filename=tool-setup.exe".to_string(),
+                                ),
+                                (
+                                    header::CONTENT_TYPE,
+                                    "application/octet-stream".to_string(),
+                                ),
+                            ],
+                            data[..1].to_vec(),
+                        )
+                            .into_response();
+                    }
+                }
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_LENGTH, total.to_string()),
+                        (header::ACCEPT_RANGES, "bytes".to_string()),
+                        (
+                            header::CONTENT_DISPOSITION,
+                            "attachment; filename=tool-setup.exe".to_string(),
+                        ),
+                        (
+                            header::CONTENT_TYPE,
+                            "application/octet-stream".to_string(),
+                        ),
+                    ],
+                    data,
+                )
+                    .into_response()
+            }
+        })
+        .head(|| async { StatusCode::UNAUTHORIZED }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("app-data");
+    let out_dir = dir.path().join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let captured: Arc<Mutex<Vec<CatchDialogRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_cb = captured.clone();
+    let out_dir_cb = out_dir.clone();
+    let launcher = Arc::new(
+        move |req: CatchDialogRequest, tx: tokio::sync::mpsc::UnboundedSender<UiCommand>| {
+            captured_cb.lock().unwrap().push(req.clone());
+            let _ = tx.send(UiCommand::ConfirmBrowserCatch {
+                download_id: req.download_id,
+                filename: req.filename,
+                dest_dir: out_dir_cb.clone(),
+                custom_dest_dir: true,
+                auto_extract: false,
+            });
+        },
+    );
+
+    let paths = AppPaths::from_data_dir(data_dir);
+    let pipe_name = unique_pipe_name();
+    let config = CoordinatorConfig::new(paths)
+        .with_system_toasts(false)
+        .with_bridge_pipe_name(&pipe_name)
+        .with_catch_dialog_launcher(launcher);
+    let mut handle = CoordinatorHandle::start(config).expect("start coordinator");
+    configure_downloads(&mut handle, &out_dir).await;
+
+    let url = format!("http://{addr}/releases/download/v1.0/tool-setup.exe");
+    let host_exe = Path::new(r"C:\ObserverDL\observerdl-native-host.exe");
+    let response = deliver_request(
+        &pipe_name,
+        BridgeRequest::CatchDownload {
+            url,
+            filename: None,
+            referer: Some("https://github.com/".into()),
+            user_agent: None,
+            cookie: Some("user_session=gh-test".into()),
+        },
+        host_exe,
+        false,
+    )
+    .await;
+    assert!(
+        matches!(
+            &response,
+            BridgeResponse::Accepted {
+                mode,
+                download_id: Some(_),
+                ..
+            } if mode == "catch"
+        ),
+        "HEAD 401 with working Range GET must be Accepted, got {response:?}"
+    );
+
+    wait_for(&mut handle, "HEAD-401 fallback download completed", |snapshot| {
+        snapshot.completed_count() == 1
+    })
+    .await;
+
+    let dialogs = captured.lock().unwrap();
+    assert_eq!(dialogs.len(), 1);
+    assert_eq!(dialogs[0].filename, "tool-setup.exe");
+    assert_eq!(dialogs[0].total_bytes, Some(payload.len() as u64));
+    assert_eq!(std::fs::read(out_dir.join("tool-setup.exe")).unwrap(), payload);
+
+    handle.shutdown();
+}
